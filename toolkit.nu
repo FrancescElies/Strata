@@ -234,6 +234,19 @@ export def --wrapped "strata serve" [config?: path, --port(-p): int = 8080, ...a
     serve-native $port $config ...$args
 }
 
+# Use checkout-local Python APIs, never the hardware-gated installer.
+def --wrapped model-prep [...args: string] {
+    let py = $ROOT | path join .venv bin python
+    let helper = $ROOT | path join strata-models.py
+    if not ($py | path exists) { error make {msg: 'Run strata python first.'} }
+    if not ($helper | path exists) { error make {msg: $"Missing ($helper)"} }
+    ^$py $helper ...$args
+}
+
+export def "strata catalog" [] { model-prep catalog | from json }
+
+export def --wrapped "strata download" [...args: string] { model-prep download ...$args }
+
 # Direct entry point for ai-tools.nu. Parse serve flags in a wrapped command;
 # other actions remain raw or explicitly routed.
 def --wrapped main [action: string = 'help', ...args: string] {
@@ -247,15 +260,16 @@ def --wrapped main [action: string = 'help', ...args: string] {
         'server' => { strata server ...$args }
         'engine' => { strata engine ...$args }
         'configs' => { strata configs }
+        'catalog' => { model-prep catalog }
+        'download' => { strata download ...$args }
+        'python' => { strata python }
+        'build' => { strata build }
         'config' => {
-            if ($args | length) < 2 {
-                error make {msg: 'Usage: config <name> <tokenizer> ...engine_args'}
-            }
-
+            if ($args | length) < 2 { error make {msg: 'Usage: config <name> <tokenizer> ...engine_args'} }
             strata config ($args | get 0) ($args | get 1) ...($args | skip 2)
         }
         'doctor' => { strata doctor }
         'status' => { strata status }
-        _ => { print 'Import with use toolkit.nu *; bridge actions: serve, server, engine, configs, config, doctor, status' }
+        _ => { print 'Import with use toolkit.nu *; bridge actions: serve, server, engine, configs, catalog, download, config, doctor, status, python, build' }
     }
 }
