@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Native Flash-Next model preparation using the local Strata checkout APIs."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parent
+SRC = ROOT / 'terminal' if (ROOT / 'terminal' / 'setup.py').is_file() else ROOT / 'engine'
+sys.path.insert(0, str(SRC))
+import setup as S
+from strata_cli.launch import adopt
+
+# Only these families use the existing native pack preparation recipe.
+FAMILIES = ('qwen', 'coder', 'swift')
+PREFIX = {'qwen': 'qwen3.8-flash-next-ista',
+          'coder': 'qwen3.8-flash-next-coder', 'swift': 'swift-1.5',
+          'unsloth': 'qwen3.8-flash-next-unsloth',
+          'gyro': 'qwen3.8-flash-next-gyro', 'nvfp4': 'qwen3.8-flash-next-nvfp4',
+          'qwen36': 'qwen3.6-35b-a3b', 'ornith': 'ornith-1.5-35b-a3b'}
+
+def catalog():
+    rows = []
+    def add(family, fam, model, info, engine, supported):
+        legacy = f'{family}-{model.lower()}'
+        name = f'{PREFIX.get(family, family)}-{model.lower()}'
+        configured = next((str(p) for p in (ROOT / f'strata-{name}.json', ROOT / f'strata-{legacy}.json') if p.is_file()), None)
+        rows.append(dict(name=name, model=fam.get('title', family), family=family,
+                         quant=model, engine=engine, native_prepare=supported,
+                         download_gb=info.get('download_gb'), weight_arena_gb=info.get('arena_gb'),
+                         upstream_ram_gb=info.get('ram_gb'), configured=configured is not None,
+                         config=configured, legacy_name=legacy,
+                         note=('Existing native recipe; runtime fit unverified' if supported else
+                               'NVIDIA only' if info.get('nvidia_only') else
+                               'Native preparation not implemented for this variant'),
+                         description=info.get('about', '')))
+    for family, fam in S.FAMILIES.items():
+        for model, info in S.MODELS.items():
+            if family in info.get('families', ('qwen', 'swift')):
+                supported = family in FAMILIES and not fam.get('shape') and not info.get('nvidia_only')
+                add(family, fam, model, info, fam.get('shape') or 'strata', supported)
+    own = getattr(S, 'OWN_PATH_FAMILIES', getattr(S, 'PREVIEW_FAMILIES', {}))
+    for table, engine in ((own, 'strata-q36'),
+                          (getattr(S, 'QWEN4_FAMILIES', {}), 'strata-q4-lite'),
+                          (getattr(S, 'HY4_FAMILIES', {}), 'strata-hy4'),
+                          (getattr(S, 'INKLING_FAMILIES', {}), 'strata-inkling'),
+                          (getattr(S, 'LING32_FAMILIES', {}), 'strata-ling32')):
+        for family, fam in table.items():
+            for model, info in fam.get('models', {}).items():
+                if any(r['family'] == family and r['quant'] == model for r in rows):
+                    continue
+                info = dict(info)
+                if 'download_gb' not in info and isinstance(fam.get('file'), str):
+                    filename = fam['file'].replace('{q}', model)
+                    entry = fam.get('sha256', {}).get(filename)
+                    if isinstance(entry, (tuple, list)) and isinstance(entry[0], int):
+                        info['download_gb'] = round(entry[0] / 1e9, 2)
+                add(family, fam, model, info, engine, False)
+    return sorted(rows, key=lambda r: (r['model'], r['name']))
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest='action', required=True)
+    sub.add_parser('catalog')
+    d = sub.add_parser('download')
+    d.add_argument('name')
+    d.add_argument('--ctx', type=int, default=8192)
+    d.add_argument('--kv', choices=('int8', 'fp16'), default='int8')
+    d.add_argument('--data-dir', type=Path, default=Path.home() / 'models' / 'strata-data')
+    d.add_argument('--gguf-dir', type=Path, help='Reuse the matching complete local GGUF set')
+    d.add_argument('--dry-run', action='store_true')
+    d.add_argument('--force-config', action='store_true')
+    a = p.parse_args()
+    rows = catalog()
+    if a.action == 'catalog':
+        print(json.dumps(rows))
+        return
+    row = next((r for r in rows if a.name.lower() in (r['name'], r['legacy_name'])), None)
+    if row is None:
+        p.error('Unknown model; run strata-catalog.')
+    if not row['native_prepare']:
+        p.error(f"{row['model']} / {row['quant']} requires a preparation route not implemented here (engine: {row['engine']}). No files downloaded.")
+    if a.ctx < 1024 or a.ctx > 32768:
+        p.error('Choose context between 1024 and 32768 for this native UMA recipe')
+    family, model = row['family'], row['quant']
+    fam = S.FAMILIES[family]
+    # Preserve existing on-disk paths and configs for legacy installations.
+    legacy = row['legacy_name']
+    data_base = a.data_dir.expanduser().resolve()
+    tag = legacy if (ROOT / f'strata-{legacy}.json').exists() or (data_base / 'models' / legacy).exists() or (data_base / 'packs' / legacy).exists() else row['name']
+    data = a.data_dir.expanduser().resolve()
+    folder = a.gguf_dir.expanduser().resolve() if a.gguf_dir else data / 'models' / tag
+
