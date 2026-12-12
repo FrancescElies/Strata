@@ -222,8 +222,8 @@ def --wrapped serve-native [port: int, config?: any, ...args: string] {
     }
     # Keep config in its original directory so config-relative paths retain meaning.
     let native = $selected | path dirname | path join $"(($selected | path parse).stem).native.json"
-    let env = ($cfg.env? | default {} | upsert ONEAPI_DEVICE_SELECTOR 'level_zero:gpu' | upsert STRATA_UMA '1' | upsert STRATA_UMA_HEADROOM_GIB ($env.STRATA_UMA_HEADROOM_GIB? | default '6' | into string) | upsert STRATA_VERIFY_DEVICE_PLAN '1' | upsert SYCL_CACHE_PERSISTENT '0')
-    $cfg | upsert exe (binary) | upsert backend 'sycl' | upsert env $env | upsert parallel 1 | to json | save -f $native
+    let native_env = ($cfg.env? | default {} | upsert ONEAPI_DEVICE_SELECTOR 'level_zero:gpu' | upsert STRATA_UMA '1' | upsert STRATA_UMA_HEADROOM_GIB ($env.STRATA_UMA_HEADROOM_GIB? | default '6' | into string) | upsert STRATA_VERIFY_DEVICE_PLAN '1' | upsert SYCL_CACHE_PERSISTENT '0')
+    $cfg | upsert exe (binary) | upsert backend 'sycl' | upsert env $native_env | upsert parallel 1 | to json | save -f $native
     print $"Native Strata: (binary)"
     print $"Config: ($native)"
     print $"API: http://127.0.0.1:($port)/v1"
@@ -247,7 +247,13 @@ def --wrapped main [action: string = 'help', ...args: string] {
         'server' => { strata server ...$args }
         'engine' => { strata engine ...$args }
         'configs' => { strata configs }
-        'config' => { strata config ...$args }
+        'config' => {
+            if ($args | length) < 2 {
+                error make {msg: 'Usage: config <name> <tokenizer> ...engine_args'}
+            }
+
+            strata config ($args | get 0) ($args | get 1) ...($args | skip 2)
+        }
         'doctor' => { strata doctor }
         'status' => { strata status }
         _ => { print 'Import with use toolkit.nu *; bridge actions: serve, server, engine, configs, config, doctor, status' }
