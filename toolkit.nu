@@ -77,7 +77,7 @@ def --wrapped intel [...args: string] {
     if not ($setup | path exists) {
         error make {msg: $"Missing ($setup). Install oneAPI 2026.1+ or set ONEAPI_SETVARS."}
     }
-    with-env {ONEAPI_DEVICE_SELECTOR: 'level_zero:gpu', SYCL_CACHE_PERSISTENT: '0', ZES_ENABLE_SYSMAN: '1', STRATA_UMA: '1', STRATA_UMA_HEADROOM_GIB: ($env.STRATA_UMA_HEADROOM_GIB? | default '6' | into string)} {
+    with-env {ONEAPI_DEVICE_SELECTOR: 'level_zero:gpu', SYCL_CACHE_PERSISTENT: '0', ZES_ENABLE_SYSMAN: '1', STRATA_VERIFY_DEVICE_PLAN: '1', STRATA_UMA: '1', STRATA_UMA_HEADROOM_GIB: ($env.STRATA_UMA_HEADROOM_GIB? | default '6' | into string)} {
         ^bash -c 'source "$1" >&2 || exit $?; shift; exec "$@"' strata-env $setup ...$args
     }
 }
@@ -162,7 +162,7 @@ export def --wrapped "strata server" [...args: string] {
 }
 
 # Set up Python only; never invoke setup.sh (which currently rejects iGPUs).
-export def "strata python" [--requirements: path = ./terminal/requirements.txt, --python: string = '3.12'] {
+export def "strata python" [--requirements: path, --python: string = '3.12'] {
     check-root
     if (which uv | is-empty) { error make {msg: 'Install uv first: https://docs.astral.sh/uv/getting-started/installation/'} }
     let req = if $requirements == null { null } else { $requirements | path expand }
@@ -180,9 +180,76 @@ export def "strata python" [--requirements: path = ./terminal/requirements.txt, 
     ^$py --version
 }
 
-# Direct script entry point, in addition to `use toolkit.nu *`.
-def main [] {
-    print 'Import with: use toolkit.nu *'
-    print 'Commands: strata deps, strata doctor, strata build, strata test, strata status, strata engine, strata python, strata server'
+# List native run configurations by filename. Do not mix with llama.cpp GGUF folders.
+export def "strata configs" [] {
+    glob ($ROOT | path join 'strata-*.json')
+    | where {|p| not ($p | str ends-with '.native.json') }
 }
 
+# Create a native run config from explicit engine arguments and a tokenizer folder.
+# Use absolute host paths for all model/pack paths in args; no Docker /work paths.
+export def --wrapped "strata config" [name: string, tokenizer: path, ...engine_args: string] {
+    check-root
+    if not ($name =~ '^[a-zA-Z0-9._-]+$') { error make {msg: 'Invalid model name'} }
+    let tok = $tokenizer | path expand
+    if not ($tok | path exists) { error make {msg: $"Tokenizer not found: ($tok)"} }
+    if ($engine_args | is-empty) { error make {msg: 'Supply model-specific engine arguments after --; see strata engine --help.'} }
+    let file = $ROOT | path join $"strata-($name).json"
+    if ($file | path exists) { error make {msg: $"Config already exists: ($file)"} }
+    {exe: (binary), cwd: $ROOT, backend: 'sycl', model_name: $name, tokenizer: $tok, args: $engine_args, parallel: 1}
+    | to json | save $file
+    print $file
+}
+
+# Prepare a separate native copy of a run config. Never overwrite the original.
+# Reject Docker paths instead of guessing host mount translations.
+def --wrapped serve-native [port: int, config?: any, ...args: string] {
+    check-root
+    if not (binary | path exists) { error make {msg: 'Run strata build first.'} }
+    let selected = if $config == null or $config == '' {
+        let choices = strata configs
+        if ($choices | is-empty) { error make {msg: 'No run configs. Create one with strata config or supply an existing native JSON config.'} }
+        if ($choices | length) == 1 { $choices | first } else { $choices | input list 'Strata model config' }
+    } else { $config | path expand }
+    if $selected == null { return }
+    let cfg = open $selected
+    if ($cfg.args? | default [] | is-empty) { error make {msg: 'Config must contain model-specific engine args.'} }
+    if ($cfg.tokenizer? | default '' | is-empty) { error make {msg: 'Config must specify a tokenizer directory.'} }
+    let cwd = $cfg.cwd? | default $ROOT
+    let paths = [$cwd $cfg.tokenizer] | append $cfg.args
+    if ($paths | any {|p| ($p | into string | str starts-with '/work/') }) {
+        error make {msg: 'Docker /work paths found. Convert model, tokenizer and cwd paths to absolute native host paths first.'}
+    }
+    # Keep config in its original directory so config-relative paths retain meaning.
+    let native = $selected | path dirname | path join $"(($selected | path parse).stem).native.json"
+    let env = ($cfg.env? | default {} | upsert ONEAPI_DEVICE_SELECTOR 'level_zero:gpu' | upsert STRATA_UMA '1' | upsert STRATA_UMA_HEADROOM_GIB ($env.STRATA_UMA_HEADROOM_GIB? | default '6' | into string) | upsert STRATA_VERIFY_DEVICE_PLAN '1' | upsert SYCL_CACHE_PERSISTENT '0')
+    $cfg | upsert exe (binary) | upsert backend 'sycl' | upsert env $env | upsert parallel 1 | to json | save -f $native
+    print $"Native Strata: (binary)"
+    print $"Config: ($native)"
+    print $"API: http://127.0.0.1:($port)/v1"
+    strata server --engine strata --config $native --host 127.0.0.1 --port ($port | into string) --parallel 1 ...$args
+}
+
+export def --wrapped "strata serve" [config?: path, --port(-p): int = 8080, ...args: string] {
+    serve-native $port $config ...$args
+}
+
+# Direct entry point for ai-tools.nu. Parse serve flags in a wrapped command;
+# other actions remain raw or explicitly routed.
+def --wrapped main [action: string = 'help', ...args: string] {
+    match $action {
+        'serve' => {
+            let port = $args | first | into int
+            let config = $args | get -o 1
+            let rest = $args | skip 2
+            serve-native $port $config ...$rest
+        }
+        'server' => { strata server ...$args }
+        'engine' => { strata engine ...$args }
+        'configs' => { strata configs }
+        'config' => { strata config ...$args }
+        'doctor' => { strata doctor }
+        'status' => { strata status }
+        _ => { print 'Import with use toolkit.nu *; bridge actions: serve, server, engine, configs, config, doctor, status' }
+    }
+}
