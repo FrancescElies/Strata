@@ -4,6 +4,72 @@
 const ROOT = path self .
 const BUILD = 'build-sycl'
 
+# Install Intel oneAPI compiler and MKL.
+export def --env "strata oneapi-install" [] {
+    ^sudo apt install -y wget gpg gpg-agent
+
+    ^wget -O- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB
+    | ^gpg --dearmor
+    | ^sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg
+    | ignore
+
+    "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main"
+    | ^sudo tee /etc/apt/sources.list.d/oneAPI.list
+    | ignore
+
+    ^sudo apt update
+
+    ^sudo apt install -y intel-oneapi-compiler-dpcpp-cpp intel-oneapi-mkl-devel
+
+    strata oneapi-use
+}
+
+# Select and verify an existing oneAPI installation.
+export def --env "strata oneapi-use" [script?: path] {
+    let candidates = [
+        $script
+        $env.ONEAPI_SETVARS?
+        "/opt/intel/oneapi/setvars.sh"
+        ($env.HOME | path join intel oneapi setvars.sh)
+    ]
+    | compact
+    | each {|p| $p | path expand }
+    | where {|p| $p | path exists }
+
+    if ($candidates | is-empty) {
+        error make {msg: "oneAPI not found. Run strata oneapi-install"}
+    }
+
+    let selected = $candidates | first
+
+    let result = (
+        ^bash -c 'source "$1" --force >&2 && icpx --version' _ $selected
+        | complete
+    )
+
+    if $result.exit_code != 0 {
+        error make {msg: $result.stderr}
+    }
+
+    let version = (
+        $result.stdout
+        | parse --regex '(?<major>20\d{2})\.(?<minor>\d+)\.(?<patch>\d+)'
+        | first
+    )
+
+    let major = $version.major | into int
+    let minor = $version.minor | into int
+
+    if ($major < 2026) or ($major == 2026 and $minor < 1) {
+        error make {msg: "Strata requires oneAPI 2026.1 or newer"}
+    }
+
+    $env.ONEAPI_SETVARS = $selected
+
+    print $"ONEAPI_SETVARS = ($selected)"
+    print $result.stdout
+}
+
 # Bash is used only to load Intel's environment and run the requested program.
 # Positional arguments avoid shell interpolation of paths or user arguments.
 def --wrapped intel [...args: string] {
@@ -96,7 +162,7 @@ export def --wrapped "strata server" [...args: string] {
 }
 
 # Set up Python only; never invoke setup.sh (which currently rejects iGPUs).
-export def "strata python" [--requirements: path, --python: string = '3.12'] {
+export def "strata python" [--requirements: path = ./terminal/requirements.txt, --python: string = '3.12'] {
     check-root
     if (which uv | is-empty) { error make {msg: 'Install uv first: https://docs.astral.sh/uv/getting-started/installation/'} }
     let req = if $requirements == null { null } else { $requirements | path expand }
@@ -119,3 +185,4 @@ def main [] {
     print 'Import with: use toolkit.nu *'
     print 'Commands: strata deps, strata doctor, strata build, strata test, strata status, strata engine, strata python, strata server'
 }
+
