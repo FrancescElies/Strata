@@ -81,7 +81,7 @@ def main():
         return
     row = next((r for r in rows if a.name.lower() in (r['name'], r['legacy_name'])), None)
     if row is None:
-        p.error('Unknown model; run strata-catalog.')
+        p.error('Unknown model; run `llm strata-catalog`.')
     if not row['native_prepare']:
         p.error(f"{row['model']} / {row['quant']} requires a preparation route not implemented here (engine: {row['engine']}). No files downloaded.")
     if a.ctx < 1024 or a.ctx > 32768:
@@ -90,9 +90,8 @@ def main():
     fam = S.FAMILIES[family]
     # Preserve existing on-disk paths and configs for legacy installations.
     legacy = row['legacy_name']
-    data_base = a.data_dir.expanduser().resolve()
-    tag = legacy if (ROOT / f'strata-{legacy}.json').exists() or (data_base / 'models' / legacy).exists() or (data_base / 'packs' / legacy).exists() else row['name']
     data = a.data_dir.expanduser().resolve()
+    tag = legacy if (ROOT / f'strata-{legacy}.json').exists() or (data / 'models' / legacy).exists() or (data / 'packs' / legacy).exists() else row['name']
     folder = a.gguf_dir.expanduser().resolve() if a.gguf_dir else data / 'models' / tag
     pack = data / 'packs' / tag
     cfg_path = ROOT / f'strata-{tag}.json'
@@ -114,9 +113,9 @@ def main():
         folder.mkdir(parents=True, exist_ok=True)
         # Upstream resumable downloader, pinned URLs and verification routines.
         opts = SimpleNamespace(models_dir=str(data / 'models'))
-        missing = sum(s.stat().st_size for s in shards if s.is_file()) / 1e9
+        present = sum(s.stat().st_size for s in shards if s.is_file()) / 1e9
         partial = sum(s.with_name(s.name + '.part').stat().st_size for s in shards if not s.is_file() and s.with_name(s.name + '.part').is_file()) / 1e9
-        need = max(0, (row['download_gb'] or 0) - missing - partial) + 8
+        need = max(0, (row['download_gb'] or 0) - present - partial) + 8
         if shutil.disk_usage(folder).free / 1e9 < need:
             p.error(f'Need approximately {need:.1f} GB free for remaining download and packing')
         if hasattr(S, 'fetch_gguf_shards'):

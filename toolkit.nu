@@ -168,9 +168,11 @@ def binary [] {
     $ROOT | path join $BUILD strata
 }
 
-export def "strata deps" [] {
+export def "strata deps" [--dry-run] {
     check-root
-    ^sudo apt install build-essential cmake ninja-build git pciutils intel-opencl-icd libze1 libze-intel-gpu1 libze-dev
+    let argv = [apt install -y build-essential cmake ninja-build git pciutils intel-opencl-icd libze1 libze-intel-gpu1 libze-dev]
+    if $dry_run { print $"sudo ($argv | str join ' ')"; return }
+    ^sudo ...$argv
 }
 
 export def "strata doctor" [] {
@@ -597,6 +599,7 @@ export def "strata bench" [
 def --wrapped main [action: string = 'help', ...args: string] {
     match $action {
         'serve' => {
+            if ($args | is-empty) { error make {msg: 'Usage: serve <port> [config] [args]'} }
             let port = $args | first | into int
             let config = $args | get -o 1
             let rest = $args | skip 2
