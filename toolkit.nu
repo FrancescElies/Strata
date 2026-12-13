@@ -70,6 +70,57 @@ export def --env "strata oneapi-use" [script?: path] {
     print $result.stdout
 }
 
+# Runtime profiles only set documented Strata / SYCL environment variables.
+# Explicit environment overrides win over profile defaults.
+def runtime-defaults [] {
+    let profile = ($env.STRATA_PROFILE? | default 'balanced')
+    let headroom = match $profile {
+        'balanced' => '6'
+        'conservative' => '8'
+        'warm-cache' => '6'
+        _ => { error make {msg: $"Unknown STRATA_PROFILE: ($profile)"} }
+    }
+    {
+        ONEAPI_DEVICE_SELECTOR: 'level_zero:gpu'
+        STRATA_UMA: '1'
+        STRATA_UMA_HEADROOM_GIB: $headroom
+        STRATA_VERIFY_DEVICE_PLAN: '1'
+        SYCL_CACHE_PERSISTENT: (if $profile == 'warm-cache' { '1' } else { '0' })
+        ZES_ENABLE_SYSMAN: '1'
+    }
+}
+
+def runtime-env [configured: record = {}] {
+    let defaults = runtime-defaults
+    let merged = ($defaults | merge $configured)
+    let overrides = (
+        $defaults | columns | reduce -f {} {|key, acc|
+            let value = ($env | get -o $key)
+            if $value == null { $acc } else {
+                $acc | upsert $key ($value | into string)
+            }
+        }
+    )
+    $merged | merge $overrides
+}
+
+export def "strata profiles" [] {
+    [
+        [name, headroom_gib, persistent_cache, purpose];
+        [balanced 6 false 'Default UMA profile']
+        [conservative 8 false 'More memory reserved for the OS']
+        [warm-cache 6 true 'Test persistent JIT cache for faster startup']
+    ]
+}
+
+export def --env "strata use-profile" [name: string] {
+    if $name not-in [balanced conservative warm-cache] {
+        error make {msg: 'Choose balanced, conservative or warm-cache'}
+    }
+    $env.STRATA_PROFILE = $name
+    runtime-env
+}
+
 # Bash is used only to load Intel's environment and run the requested program.
 # Positional arguments avoid shell interpolation of paths or user arguments.
 def --wrapped intel [...args: string] {
@@ -77,7 +128,7 @@ def --wrapped intel [...args: string] {
     if not ($setup | path exists) {
         error make {msg: $"Missing ($setup). Install oneAPI 2026.1+ or set ONEAPI_SETVARS."}
     }
-    with-env {ONEAPI_DEVICE_SELECTOR: 'level_zero:gpu', SYCL_CACHE_PERSISTENT: '0', ZES_ENABLE_SYSMAN: '1', STRATA_VERIFY_DEVICE_PLAN: '1', STRATA_UMA: '1', STRATA_UMA_HEADROOM_GIB: ($env.STRATA_UMA_HEADROOM_GIB? | default '6' | into string)} {
+    with-env (runtime-env) {
         ^bash -c 'source "$1" >&2 || exit $?; shift; exec "$@"' strata-env $setup ...$args
     }
 }
@@ -93,7 +144,7 @@ def binary [] { $ROOT | path join $BUILD strata }
 
 export def "strata deps" [] {
     check-root
-    ^sudo apt install build-essential cmake ninja-build git pciutils intel-opencl-icd libze1 libze-intel-gpu1
+    ^sudo apt install build-essential cmake ninja-build git pciutils intel-opencl-icd libze1 libze-intel-gpu1 libze-dev
 }
 
 export def "strata doctor" [] {
@@ -113,14 +164,35 @@ export def "strata doctor" [] {
 }
 
 # Default is portable JIT. Pass an AOT target only after checking ocloc support.
-export def "strata build" [--jobs(-j): int = 4, --aot: string, --tests] {
+export def "strata build" [--jobs(-j): int = 4, --aot: string, --tests, --i8-esimd: string = 'AUTO', --slow-iq] {
     check-root
     if $jobs < 1 { error make {msg: 'jobs must be positive'} }
     intel icpx --version
     let dir = ($ROOT | path join $BUILD)
     let parity = if $tests { 'ON' } else { 'OFF' }
     let target = $aot | default ''
-    intel cmake -S ($ROOT | path join engine sycl) -B $dir -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx $"-DSTRATA_SYCL_PARITY=($parity)" $"-DSTRATA_SYCL_AOT=($target)"
+    if $i8_esimd not-in [AUTO ON OFF] { error make {msg: '--i8-esimd must be AUTO, ON or OFF'} }
+    let source = ($ROOT | path join engine sycl)
+    let cmake_source = (open --raw ($source | path join CMakeLists.txt))
+    mut opts = [
+        -DCMAKE_BUILD_TYPE=Release
+        -DCMAKE_C_COMPILER=icx
+        -DCMAKE_CXX_COMPILER=icpx
+        $"-DSTRATA_SYCL_PARITY=($parity)"
+        $"-DSTRATA_SYCL_AOT=($target)"
+    ]
+    if ($cmake_source | str contains 'STRATA_SYCL_I8_ESIMD') {
+        $opts = ($opts | append $"-DSTRATA_SYCL_I8_ESIMD=($i8_esimd)")
+    } else if $i8_esimd != 'AUTO' {
+        error make {msg: 'This checkout does not expose STRATA_SYCL_I8_ESIMD'}
+    }
+    if ($cmake_source | str contains 'STRATA_SYCL_IQ_DECODE_FAST') {
+        let fast = if $slow_iq { 'OFF' } else { 'ON' }
+        $opts = ($opts | append $"-DSTRATA_SYCL_IQ_DECODE_FAST=($fast)")
+    } else if $slow_iq {
+        error make {msg: 'This checkout does not expose STRATA_SYCL_IQ_DECODE_FAST'}
+    }
+    intel cmake -S $source -B $dir -G Ninja ...$opts
     if $tests {
         intel cmake --build $dir --parallel ($jobs | into string)
     } else {
@@ -150,7 +222,7 @@ export def --wrapped "strata engine" [...args: string] {
 }
 
 # Native server: pass an existing, model-specific run config using the server's
-# own CLI flags. Inspect `strata server --help` first. No automatic model packing.
+# own CLI flags. Inspect `strata server --help` first. Model preparation is separate.
 export def --wrapped "strata server" [...args: string] {
     check-root
     let py = ($ROOT | path join .venv bin python)
@@ -158,7 +230,15 @@ export def --wrapped "strata server" [...args: string] {
     if not ($py | path exists) { error make {msg: 'Create the Python environment with strata python first.'} }
     if not ($server | path exists) { error make {msg: 'Intel server wrapper not found in checkout.'} }
     cd $ROOT
-    intel $py $server ...$args
+    # Keep the GPU context alive even if Pi is idle or closed.
+    if ($env.STRATA_NO_SLEEP? | default '1' | into string) == '0' {
+        intel $py $server ...$args
+    } else {
+        if (which systemd-inhibit | is-empty) {
+            error make {msg: 'systemd-inhibit missing. Install systemd or explicitly set STRATA_NO_SLEEP=0.'}
+        }
+        intel systemd-inhibit --what=sleep:handle-lid-switch --mode=block --who=Strata '--why=GPU inference active' $py $server ...$args
+    }
 }
 
 # Set up Python only; never invoke setup.sh (which currently rejects iGPUs).
@@ -222,12 +302,14 @@ def --wrapped serve-native [port: int, config?: any, ...args: string] {
     }
     # Keep config in its original directory so config-relative paths retain meaning.
     let native = $selected | path dirname | path join $"(($selected | path parse).stem).native.json"
-    let native_env = ($cfg.env? | default {} | upsert ONEAPI_DEVICE_SELECTOR 'level_zero:gpu' | upsert STRATA_UMA '1' | upsert STRATA_UMA_HEADROOM_GIB ($env.STRATA_UMA_HEADROOM_GIB? | default '6' | into string) | upsert STRATA_VERIFY_DEVICE_PLAN '1' | upsert SYCL_CACHE_PERSISTENT '0')
+    let native_env = (runtime-env ($cfg.env? | default {}))
     $cfg | upsert exe (binary) | upsert backend 'sycl' | upsert env $native_env | upsert parallel 1 | to json | save -f $native
     print $"Native Strata: (binary)"
     print $"Config: ($native)"
     print $"API: http://127.0.0.1:($port)/v1"
-    strata server --engine strata --config $native --host 127.0.0.1 --port ($port | into string) --parallel 1 ...$args
+    with-env $native_env {
+        strata server --engine strata --config $native --host 127.0.0.1 --port ($port | into string) --parallel 1 ...$args
+    }
 }
 
 export def --wrapped "strata serve" [config?: path, --port(-p): int = 8080, ...args: string] {
@@ -247,6 +329,62 @@ export def "strata catalog" [] { model-prep catalog | from json }
 
 export def --wrapped "strata download" [...args: string] { model-prep download ...$args }
 
+# Read the actual build cache and local source, not assumed upstream defaults.
+export def "strata audit" [] {
+    check-root
+    print '=== BUILD CACHE ==='
+    let cache = ($ROOT | path join $BUILD CMakeCache.txt)
+    if ($cache | path exists) {
+        open --raw $cache | lines
+        | where {|l| $l =~ '^(STRATA_|CMAKE_BUILD_TYPE:|CMAKE_CXX_COMPILER:|CMAKE_CXX_FLAGS_RELEASE:|MKL_)'}
+        | str join "\n" | print
+    } else { print 'No CMake cache; run strata build.' }
+    print '=== LOCAL BUILD OPTION SUPPORT ==='
+    let src = (open --raw ($ROOT | path join engine sycl CMakeLists.txt))
+    for name in [STRATA_SYCL_AOT STRATA_SYCL_PARITY STRATA_SYCL_I8_ESIMD STRATA_SYCL_IQ_DECODE_FAST STRATA_GEOMETRY] {
+        print {option: $name, present: ($src | str contains $name)}
+    }
+    print '=== DEFAULT RUNTIME (before model config overrides) ==='
+    print (runtime-env)
+    print '=== DEVICE ==='
+    intel sycl-ls
+    print '=== SLEEP INHIBITORS ==='
+    if (which systemd-inhibit | is-not-empty) { ^systemd-inhibit --list --no-pager | detect columns --guess }
+}
+
+# Measure end-to-end non-streaming completion on an already running server.
+# Prompt token counts come from the API, not an assumed word/token conversion.
+export def "strata bench" [--port: int = 8080, --gen: int = 256, --words: int = 512, --repeats: int = 3] {
+    if $gen < 1 or $words < 1 or $repeats < 1 { error make {msg: 'gen, words and repeats must be positive'} }
+    let base = $"http://127.0.0.1:($port)/v1"
+    let key = ($env.STRATA_API_KEY? | default 'none')
+    let headers = [Authorization $"Bearer ($key)"]
+    let models = (http get --headers $headers $"($base)/models" | get data)
+    if ($models | is-empty) { error make {msg: 'No served models'} }
+    let model = ($models | first | get id)
+    let prompt = ((1..$words | each {|n| $"Item ($n): explain the tradeoffs of a simple software design." } | str join "\n") + "\nWrite a detailed technical explanation.")
+    1..$repeats | each {|run|
+        let start = (date now)
+        let result = (http post --headers $headers --content-type application/json --max-time 30min $"($base)/chat/completions" {
+            model: $model
+            messages: [{role: 'user', content: $prompt}]
+            temperature: 0
+            max_tokens: $gen
+            stream: false
+        })
+        let elapsed = ((((date now) - $start) | into int) / 1000000000)
+        let tokens = ($result.usage?.completion_tokens? | default null)
+        {
+            run: $run
+            model: $model
+            prompt_tokens: ($result.usage?.prompt_tokens? | default null)
+            completion_tokens: $tokens
+            seconds: ($elapsed | math round --precision 2)
+            end_to_end_tps: (if $tokens != null and $elapsed > 0 { $tokens / $elapsed | math round --precision 2 } else { null })
+        }
+    }
+}
+
 # Direct entry point for ai-tools.nu. Parse serve flags in a wrapped command;
 # other actions remain raw or explicitly routed.
 def --wrapped main [action: string = 'help', ...args: string] {
@@ -262,14 +400,26 @@ def --wrapped main [action: string = 'help', ...args: string] {
         'configs' => { strata configs }
         'catalog' => { model-prep catalog }
         'download' => { strata download ...$args }
-        'python' => { strata python }
-        'build' => { strata build }
+        'python' => {
+            if ($args | is-not-empty) { error make {msg: 'For Python options: cd to Strata, use toolkit.nu *, then strata python --help'} }
+            strata python
+        }
+        'build' => {
+            if ($args | is-not-empty) { error make {msg: 'For build options: cd to Strata, use toolkit.nu *, then strata build --help'} }
+            strata build
+        }
         'config' => {
             if ($args | length) < 2 { error make {msg: 'Usage: config <name> <tokenizer> ...engine_args'} }
             strata config ($args | get 0) ($args | get 1) ...($args | skip 2)
         }
+        'audit' => { strata audit }
+        'profiles' => { strata profiles }
+        'bench' => {
+            if ($args | is-not-empty) { error make {msg: 'For benchmark options: cd to Strata, use toolkit.nu *, then strata bench --help'} }
+            strata bench
+        }
         'doctor' => { strata doctor }
         'status' => { strata status }
-        _ => { print 'Import with use toolkit.nu *; bridge actions: serve, server, engine, configs, catalog, download, config, doctor, status, python, build' }
+        _ => { print 'Import with use toolkit.nu *; bridge actions: serve, server, engine, configs, catalog, download, config, doctor, status, python, build, audit, profiles, bench (import toolkit for typed options)' }
     }
 }
