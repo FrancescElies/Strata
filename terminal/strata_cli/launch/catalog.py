@@ -276,7 +276,7 @@ def install_root(explicit: str | os.PathLike | None = None, src: str | os.PathLi
 INTEL_ARC = {"0x56a1": ("Arc A750", 8.0), "0x56a2": ("Arc A580", 8.0), "0x56a0": ("Arc A770", 8.0), "0x56a5": ("Arc A380", 6.0),
              "0x56a6": ("Arc A310", 4.0), "0x5690": ("Arc A770M", 16.0), "0xe20b": ("Arc B580", 12.0), "0xe20c": ("Arc B570", 10.0),
              "0xe223": ("Arc Pro B70", 32.0), "0xe222": ("Arc Pro B65", 32.0), "0xe221": ("Arc Pro B60", 24.0), "0xe211": ("Arc Pro B60", 24.0),
-             "0xe212": ("Arc B50", 16.0)}
+             "0xe212": ("Arc B50", 16.0), "0xb082": ("Arc B390", 28.6)}      # local patch: the B390 built into the processor (8086:b082)
 
 
 #: PCI id ranges of Intel's discrete cards, for a model that is not in the table above (a new Battlemage or Alchemist part): such a card is counted as an

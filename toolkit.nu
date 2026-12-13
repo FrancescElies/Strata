@@ -180,8 +180,15 @@ def check-root [] {
     }
 }
 
+# The engine binary serve/engine/test use. STRATA_BIN wins (an absolute path, for a build of
+# another geometry), then STRATA_BUILD (build-<name> beside the checkout: 'sycl' is the
+# flash_next build from `strata build`, 'q4' the q4_lite geometry that reads .strata Q4S packs).
 def binary [] {
-    $ROOT | path join $BUILD strata
+    if ($env.STRATA_BIN? | default '') != '' { return ($env.STRATA_BIN | path expand) }
+    let build = $env.STRATA_BUILD? | default $BUILD
+    if not ($build =~ '^[a-zA-Z0-9._-]+$') { error make {msg: 'Invalid STRATA_BUILD'} }
+    let dir = if ($build | str starts-with 'build-') { $build } else { 'build-' + $build }
+    $ROOT | path join $dir strata
 }
 
 # Build tools only. Level Zero / OpenCL / oneAPI packages are owned by the
@@ -537,8 +544,19 @@ def --wrapped serve-native [port: int, config?, ...args: string] {
     # Keep config in its original directory so config-relative paths retain meaning.
     let native = $selected | path dirname | path join $"(($selected | path parse).stem).native.json"
     let native_env = runtime-env ($cfg.env? | default {})
-    $cfg | upsert args $engine_args | upsert exe (binary) | upsert backend 'sycl' | upsert env $native_env | upsert parallel 1 | to json | save -f $native
-    print $"Native Strata: (binary)"
+    # Which engine: STRATA_BIN/STRATA_BUILD always win; else an absolute exe the config already
+    # names and that exists (so a config built for another geometry, e.g. build-sycl-q4 for the
+    # Qwen4 .strata packs, keeps it); else the build `strata build` made.
+    let configured = $cfg.exe? | default '' | into string
+    let exe = if ($env.STRATA_BIN? | default '') != '' or ($env.STRATA_BUILD? | default '') != '' {
+        binary
+    } else if ($configured | str starts-with '/') and ($configured | path exists) {
+        $configured | path expand
+    } else {
+        binary
+    }
+    $cfg | upsert args $engine_args | upsert exe $exe | upsert backend 'sycl' | upsert env $native_env | upsert parallel 1 | to json | save -f $native
+    print $"Native Strata: ($exe)"
     print $"Profile: ($env.STRATA_PROFILE? | default 'balanced')"
     print $"UMA headroom: ($native_env.STRATA_UMA_HEADROOM_GIB) GiB"
     print $"Config: ($native)"

@@ -87,7 +87,8 @@ QWEN_SYCL_WINDOWS_FAMILIES = ("qwen", "coder")
 #: SYCL packages are built ahead of time for bmg-g31 only (no SPIR-V fallback), so Windows Intel Qwen4 and a Windows SYCL package of 0.1.78 or newer need one of these cards (engine_fit_reasons, route_here).
 INTEL_DEVICE_ARCH = {0xe223: "bmg-g31", 0xe222: "bmg-g31",
                      0xe20b: "bmg-g21", 0xe20c: "bmg-g21", 0xe212: "bmg-g21", 0xe221: "bmg-g21", 0xe211: "bmg-g21",
-                     0x56a0: "acm-g10", 0x56a1: "acm-g10", 0x56a2: "acm-g10", 0x5690: "acm-g10", 0x56a5: "acm-g11", 0x56a6: "acm-g11"}
+                     0x56a0: "acm-g10", 0x56a1: "acm-g10", 0x56a2: "acm-g10", 0x5690: "acm-g10", 0x56a5: "acm-g11", 0x56a6: "acm-g11",
+                     0xb082: "bmg-g31"}                    # local patch: the B390 built into the processor, offered the bmg-g31 SYCL packages
 
 
 def intel_arch_of(device) -> str:

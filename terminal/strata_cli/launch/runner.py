@@ -1664,7 +1664,7 @@ class Runner:
                     args += ["--backend", "sycl"]            # #6691: route Inkling-2-Mini & Hy4-Flash through setup.py's Intel SYCL control path
             except Exception:                                # noqa: BLE001
                 pass
-        elif self.intel_chosen() and self.intel_downloads():       # a GGUF model for an Intel Arc card whose files are not here: setup's Intel path downloads, prepares and writes the settings (intel_control_setup)
+        elif self.intel_chosen() and (self.intel_downloads() or self.qwen4_main_converts()):       # a GGUF model for an Intel Arc card whose files are not here: setup's Intel path downloads, prepares and writes the settings (intel_control_setup); local: a Qwen4 .strata tier the installed engine can run on the main engine is prepared by setup.py too
             args += ["--backend", "sycl"]
         if fam in ("qwen", "coder"):
             args += ["--experimental-speed-projection", "off"]
@@ -2047,7 +2047,7 @@ class Runner:
             adopted = self.adopt_prepared_files("no Mac model installer in this Terminal")
             if adopted is not None:
                 return adopted
-        if self.intel_chosen() and not self.intel_downloads():
+        if self.intel_chosen() and not self.intel_downloads() and not self.qwen4_main_converts():
             adopted = self.adopt_prepared_files("", chosen=True)
             if adopted is not None:
                 return adopted
@@ -2273,6 +2273,19 @@ class Runner:
             from strata_control import engine_component
             return engine_component.detect_backend()[0] == "sycl"
         except Exception:                                        # noqa: BLE001
+            return False
+
+    def qwen4_main_converts(self) -> bool:
+        """Local patch: a Qwen4 `.strata` tier whose installed q4_lite engine declares STRATA_QWEN4_ON_MAIN (`strata_on_main`) is prepared by
+        setup.py (converted dense GGUF + pack, written into the run config), never by adopt_prepared_files, which only checks for files that are
+        already there and writes the standalone-host config that this engine cannot run."""
+        if getattr(self.s, "family", None) != "qwen4-35b-a3b" or not getattr(self.s, "model_path", None):
+            return False
+        try:
+            from strata_control import qwen4_family
+            build = qwen4_family.build_of_file(self.s.model_path) or self.s.model
+            return qwen4_family.uses_main_converter(build, self.loop_backend() or None, parallel=getattr(self.s, "parallel", 1) or 1)
+        except Exception:                                        # noqa: BLE001 - no table, no change
             return False
 
     def prepare_pack(self, model_dir: Path, pack: Path, shards: list) -> None:
