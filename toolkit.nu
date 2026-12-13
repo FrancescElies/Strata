@@ -4,23 +4,28 @@
 const ROOT = path self .
 const BUILD = 'build-sycl'
 
-# Install Intel oneAPI compiler and MKL.
+# Host packages, drivers and SDKs are provisioned once, by the llama.cpp
+# toolkit (toolkit deps sycl / toolkit install-npu-driver). This file only
+# selects and verifies an existing toolchain.
+def llama-src [] {
+    $env.LLAMA_SRC? | default ($env.HOME | path join src llama.cpp) | path expand
+}
+
+def llama-toolkit-path [] {
+    let file = llama-src | path join toolkit.nu
+    if ($file | path exists) { $file } else { null }
+}
+
+# Install Intel oneAPI compiler and MKL through the llama.cpp toolkit.
 export def --env "strata oneapi-install" [] {
-    ^sudo apt install -y wget gpg gpg-agent
-
-    ^wget -O- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB
-    | ^gpg --dearmor
-    | ^sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg
-    | ignore
-
-    "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main"
-    | ^sudo tee /etc/apt/sources.list.d/oneAPI.list
-    | ignore
-
-    ^sudo apt update
-
-    ^sudo apt install -y intel-oneapi-compiler-dpcpp-cpp intel-oneapi-mkl-devel
-
+    let toolkit = llama-toolkit-path
+    if $toolkit == null {
+        error make {
+            msg: 'oneAPI provisioning belongs to the llama.cpp toolkit. Set LLAMA_SRC to a llama.cpp checkout with toolkit.nu, then run: toolkit deps sycl'
+        }
+    }
+    print $"Installing oneAPI through ($toolkit)"
+    ^nu --no-config-file $toolkit deps sycl
     strata oneapi-use
 }
 
@@ -168,11 +173,25 @@ def binary [] {
     $ROOT | path join $BUILD strata
 }
 
+# Build tools only. Level Zero / OpenCL / oneAPI packages are owned by the
+# llama.cpp toolkit, which provisions vendor and driver packages on this host.
 export def "strata deps" [--dry-run] {
     check-root
-    let argv = [apt install -y build-essential cmake ninja-build git pciutils intel-opencl-icd libze1 libze-intel-gpu1 libze-dev]
-    if $dry_run { print $"sudo ($argv | str join ' ')"; return }
+    let argv = [apt install -y build-essential cmake ninja-build git pciutils]
+    if $dry_run {
+        print $"sudo ($argv | str join ' ')"
+        print 'GPU runtime packages: toolkit deps sycl (llama.cpp toolkit)'
+        return
+    }
     ^sudo ...$argv
+    let toolkit = llama-toolkit-path
+    if $toolkit != null {
+        print $"Runtime/GPU packages through ($toolkit)"
+        ^nu --no-config-file $toolkit deps sycl
+    } else {
+        print 'GPU runtime packages are owned by the llama.cpp toolkit: toolkit deps sycl'
+        print 'Manual equivalent: sudo apt install intel-opencl-icd libze1 libze-intel-gpu1 libze-dev'
+    }
 }
 
 export def "strata doctor" [] {
@@ -257,11 +276,22 @@ export def "strata test" [] {
     )
 }
 
-export def "strata status" [] {
+# Machine-readable state for the ai-tools bridge and other script callers.
+def bridge-status [] {
     check-root
-    print {root: $ROOT, binary: (binary), built: (binary | path exists)}
-    ^git -C $ROOT rev-parse --short HEAD
-    if (binary | path exists) { intel (binary) --version }
+    let bin = binary
+    {
+        root: $ROOT
+        binary: $bin
+        built: ($bin | path exists)
+        commit: (^git -C $ROOT rev-parse --short HEAD | str trim)
+    }
+}
+
+export def "strata status" [] {
+    let state = bridge-status
+    print $state
+    if $state.built { intel $state.binary --version }
 }
 
 export def --wrapped "strata engine" [...args: string] {
@@ -598,6 +628,15 @@ export def "strata bench" [
 # other actions remain raw or explicitly routed.
 def --wrapped main [action: string = 'help', ...args: string] {
     match $action {
+        # Script-mode API for external Nushell modules; mirrors the llama.cpp toolkit.
+        'bridge' => {
+            match ($args | get 0?) {
+                'status' => { bridge-status | to json -r }
+                'configs' => { strata configs | to json -r }
+                'catalog' => { model-prep catalog }
+                _ => { error make {msg: 'Unknown strata bridge action'} }
+            }
+        }
         'serve' => {
             if ($args | is-empty) { error make {msg: 'Usage: serve <port> [config] [args]'} }
             let port = $args | first | into int
@@ -646,6 +685,6 @@ def --wrapped main [action: string = 'help', ...args: string] {
         }
         'doctor' => { strata doctor }
         'status' => { strata status }
-        _ => { print 'Import with use toolkit.nu *; bridge actions: serve, server, engine, configs, catalog, download, config, doctor, status, python, build, audit, profiles, bench (import toolkit for typed options)' }
+        _ => { print 'Import with use toolkit.nu *; bridge actions: status, configs, catalog. Routed actions: serve, server, engine, configs, catalog, download, config, doctor, status, python, build, audit, profiles, bench (import toolkit for typed options)' }
     }
 }
