@@ -68,6 +68,99 @@ def verify_local_set(shards, fam, model, deep=False):
     if deep:
         S.check_shards(shards)
 
+
+def total_ram_gib() -> float:
+    return os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / 2 ** 30
+
+
+def unified_memory() -> bool:
+    """Integrated Intel graphics share the system RAM, so a model's weights count once. A discrete
+    card (its own VRAM above 2 GiB) is not unified."""
+    try:
+        from strata_cli.launch import adopt
+    except Exception:
+        return False
+    if adopt.intel_driver() not in ('i915', 'xe'):
+        return False
+    for p in Path('/sys/class/drm').glob('card[0-9]/device/mem_info_vram_total'):
+        try:
+            if int(p.read_text().strip()) > 2 * 2 ** 30:
+                return False
+        except (OSError, ValueError):
+            continue
+    return True
+
+
+def recommended_build() -> tuple[str, str]:
+    """Strata's own fit rule picks the Strata pack for this machine (README: Compact 12 GiB,
+    Balanced 24 GiB, Ultra 32 GiB). Falls back to the family default when the rule cannot answer."""
+    from strata_control import qwen4_family as Q
+    ram, unified = total_ram_gib(), unified_memory()
+    try:
+        rec = S.qwen4_fit.recommend(None, ram, unified=unified)
+        build = rec['build'] if isinstance(rec, dict) else str(rec)
+        if build in Q.BUILDS:
+            return build, f"Strata's fit rule for {ram:.0f} GiB {'unified memory' if unified else 'RAM'}"
+    except Exception:
+        pass
+    return Q.DEFAULT_BUILD, f"fallback for {ram:.0f} GiB RAM"
+
+
+def defaults_table() -> str:
+    """The README's Strata packs table, with the build that fits this machine marked."""
+    from strata_control import qwen4_family as Q
+    pick, why = recommended_build()
+    made_for = {'Compact': '12 GiB graphics card', 'Balanced': '24 GiB graphics card',
+                'Ultra': '32 GiB graphics card'}
+    size = lambda n: ((Q.FILES.get(n) or (0, ''))[0] or 0) / 1e9  # noqa: E731
+    lines = ['Qwen4-35B-A3B - Strata packs (pack size from the README; on disk adds the PLE table, MTP and Vision)',
+             '',
+             '  Pack              Pack GB   On disk GB   Made for',
+             '  ----------------  -------   ----------   ---------------------']
+    for b in Q.BUILDS:
+        pack = size(Q.MODEL_FILES[b])
+        total = pack + size(Q.PLE_FILES[Q.DEFAULT_PLE]) + size(Q.MTP_FILE) + size(Q.VISION_FILE)
+        mark = '  <- default' if b == pick else ''
+        lines.append(f'  Strata {b:<9}  {pack:7.2f}   {total:10.2f}   {made_for.get(b, Q.BUILD_ABOUT.get(b, ""))}{mark}')
+    lines += ['', f'  Default: Strata {pick} ({why})']
+    return '\n'.join(lines)
+
+
+def default_name() -> str:
+    return f'qwen4-35b-a3b-{recommended_build()[0].lower()}'
+
+
+def qwen4_download(a, row) -> None:
+    """Strata's own Qwen4 packs: a `.strata` build plus the PLE table and the MTP/Vision sidecars,
+    fetched from the pinned sources the upstream family module lists."""
+    from strata_control import qwen4_family as Q
+    build = getattr(a, 'build', None) or row['quant']
+    if build not in Q.BUILDS:
+        build = Q.DEFAULT_BUILD
+    ple = getattr(a, 'ple', None) or Q.DEFAULT_PLE
+    names = [Q.MODEL_FILES[build], Q.PLE_FILES[ple]]
+    if not getattr(a, 'no_vision', False):
+        names.append(Q.VISION_FILE)
+    if not getattr(a, 'no_mtp', False):
+        names.append(Q.MTP_FILE)
+    models = Path(a.models_root).expanduser().resolve()
+    folder = a.gguf_dir.expanduser().resolve() if a.gguf_dir else models / Q.FAMILY
+    total = sum(((Q.FILES.get(n) or (0, ''))[0] or 0) for n in names) / 1e9
+    print(json.dumps({'model': row['name'], 'build': build, 'ple': ple, 'folder': str(folder),
+                      'files': names, 'download_gb': round(total, 2)}, indent=2), flush=True)
+    if a.dry_run:
+        return
+    folder.mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(folder).free / 1e9
+    if free < total + 8:
+        raise SystemExit(f'Need about {total + 8:.1f} GB free in {folder}; {free:.1f} GB free')
+    ns = SimpleNamespace(models_dir=str(models), gguf_dir=None)
+    for name in names:
+        S.qwen4_fetch(ns, name, folder, own=False)
+    print(f'Downloaded {len(names)} files to {folder}')
+    print('Engine: strata-q4-lite (upstream component, no server mode yet): these packs are ready for the '
+          'Strata app. GGUF families that this toolkit serves come from `strata download <name>`.')
+
 def catalog():
     rows = []
     def add(family, fam, model, info, engine, supported):
@@ -123,8 +216,13 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest='action', required=True)
     sub.add_parser('catalog')
+    sub.add_parser('defaults')
     d = sub.add_parser('download')
-    d.add_argument('name')
+    d.add_argument('name', nargs='?', help='Catalogue name; default: the Strata pack that fits this machine')
+    d.add_argument('--build', choices=('Compact', 'Balanced', 'Ultra'), help='Strata pack tier (default: the fit rule)')
+    d.add_argument('--ple', choices=('Q4', 'Q8'), help='PLE table quantization (default Q4)')
+    d.add_argument('--no-mtp', action='store_true', help='Skip the MTP sidecar')
+    d.add_argument('--no-vision', action='store_true', help='Skip the Vision sidecar')
     d.add_argument('--ctx', type=int, default=8192)
     d.add_argument('--kv', choices=('int8', 'fp16'), default='int8')
     d.add_argument('--data-dir', type=Path, default=data_dir(), help='Packs and run configs (derived artifacts)')
@@ -135,12 +233,21 @@ def main():
     d.add_argument('--verify-sha', action='store_true', help='Hash every shard instead of checking pinned sizes only')
     a = p.parse_args()
     rows = catalog()
+    if a.action == 'defaults':
+        print(defaults_table())
+        return
     if a.action == 'catalog':
         print(json.dumps(rows))
         return
+    if a.name is None:
+        a.name = default_name()
+        print(defaults_table(), file=sys.stderr)
     row = next((r for r in rows if a.name.lower() in (r['name'], r['legacy_name'])), None)
     if row is None:
         p.error('Unknown model; run `llm strata-catalog`.')
+    if row['family'] == 'qwen4-35b-a3b':
+        qwen4_download(a, row)
+        return
     if not row['native_prepare']:
         p.error(f"{row['model']} / {row['quant']} requires a preparation route not implemented here (engine: {row['engine']}). No files downloaded.")
     if a.ctx < 1024 or a.ctx > 32768:

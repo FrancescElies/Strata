@@ -567,6 +567,10 @@ export def "strata catalog" [] {
 
 export def --wrapped "strata download" [...args: string] { model-prep download ...$args }
 
+# The README's Strata packs table, with the build that fits this machine marked.
+# `strata download` with no name downloads exactly that build.
+export def "strata defaults" [] { model-prep defaults }
+
 # Read the actual build cache and local source, not assumed upstream defaults.
 export def "strata audit" [] {
     check-root
