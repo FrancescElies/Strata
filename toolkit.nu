@@ -73,7 +73,7 @@ export def --env "strata oneapi-use" [script?: path] {
 # Runtime profiles only set documented Strata / SYCL environment variables.
 # Explicit environment overrides win over profile defaults.
 def runtime-defaults [] {
-    let profile = ($env.STRATA_PROFILE? | default 'balanced')
+    let profile = $env.STRATA_PROFILE? | default 'balanced'
     let headroom = match $profile {
         'balanced' => '6'
         'conservative' => '8'
@@ -97,10 +97,15 @@ def runtime-env [configured: record = {}] {
     let defaults = runtime-defaults
     # A selected profile controls its own memory/cache settings, even if a
     # generated model config contains the old default values.
-    let merged = ($defaults | merge $configured | upsert STRATA_UMA_HEADROOM_GIB $defaults.STRATA_UMA_HEADROOM_GIB | upsert SYCL_CACHE_PERSISTENT $defaults.SYCL_CACHE_PERSISTENT)
+    let merged = (
+        $defaults
+        | merge $configured
+        | upsert STRATA_UMA_HEADROOM_GIB $defaults.STRATA_UMA_HEADROOM_GIB
+        | upsert SYCL_CACHE_PERSISTENT $defaults.SYCL_CACHE_PERSISTENT
+    )
     let overrides = (
         $defaults | columns | reduce -f {} {|key, acc|
-            let value = ($env | get -o $key)
+            let value = $env | get -o $key
             if $value == null { $acc } else {
                 $acc | upsert $key ($value | into string)
             }
@@ -112,18 +117,27 @@ def runtime-env [configured: record = {}] {
 export def "strata profiles" [] {
     [
         [name, headroom_gib, persistent_cache, purpose];
-        [balanced 6 false 'Default UMA profile']
-        [conservative 8 false 'More memory reserved for the OS']
-        [warm-cache 6 true 'Test persistent JIT cache for faster startup']
-        [performance 4 false 'More memory available for expert residency']
-        [speculative 4 false 'MTP draft depth 4; requires compatible sidecar']
-        [experimental 4 false 'MTP draft depth 2; compare against speculative']
+        [balanced, 6, false, 'Default UMA profile']
+        [conservative, 8, false, 'More memory reserved for the OS']
+        [warm-cache, 6, true, 'Test persistent JIT cache for faster startup']
+        [performance, 4, false, 'More memory available for expert residency']
+        [speculative, 4, false, 'MTP draft depth 4; requires compatible sidecar']
+        [experimental, 4, false, 'MTP draft depth 2; compare against speculative']
     ]
 }
 
 export def --env "strata use-profile" [name: string] {
-    if $name not-in [balanced conservative warm-cache performance speculative experimental] {
-        error make {msg: 'Choose balanced, conservative, warm-cache, performance, speculative or experimental'}
+    if $name not-in [
+        balanced
+        conservative
+        warm-cache
+        performance
+        speculative
+        experimental
+    ] {
+        error make {
+            msg: 'Choose balanced, conservative, warm-cache, performance, speculative or experimental'
+        }
     }
     $env.STRATA_PROFILE = $name
     runtime-env
@@ -132,9 +146,11 @@ export def --env "strata use-profile" [name: string] {
 # Bash is used only to load Intel's environment and run the requested program.
 # Positional arguments avoid shell interpolation of paths or user arguments.
 def --wrapped intel [...args: string] {
-    let setup = ($env.ONEAPI_SETVARS? | default '/opt/intel/oneapi/setvars.sh' | path expand)
+    let setup = $env.ONEAPI_SETVARS? | default '/opt/intel/oneapi/setvars.sh' | path expand
     if not ($setup | path exists) {
-        error make {msg: $"Missing ($setup). Install oneAPI 2026.1+ or set ONEAPI_SETVARS."}
+        error make {
+            msg: $"Missing ($setup). Install oneAPI 2026.1+ or set ONEAPI_SETVARS."
+        }
     }
     with-env (runtime-env) {
         ^bash -c 'source "$1" >&2 || exit $?; shift; exec "$@"' strata-env $setup ...$args
@@ -148,7 +164,9 @@ def check-root [] {
     }
 }
 
-def binary [] { $ROOT | path join $BUILD strata }
+def binary [] {
+    $ROOT | path join $BUILD strata
+}
 
 export def "strata deps" [] {
     check-root
@@ -161,7 +179,9 @@ export def "strata doctor" [] {
     ^uname -r
     ^lspci -nn | lines | where {|l| $l =~ '(?i)vga|display|3d controller'} | to text | print
     print 'Render nodes and groups:'
-    if ('/dev/dri' | path exists) { ls -l /dev/dri | print }
+    if ('/dev/dri' | path exists) {
+        ls -l /dev/dri | print
+    }
     ^id
     ^free -h
     print 'oneAPI compiler and Level Zero devices:'
@@ -172,16 +192,22 @@ export def "strata doctor" [] {
 }
 
 # Default is portable JIT. Pass an AOT target only after checking ocloc support.
-export def "strata build" [--jobs(-j): int = 4, --aot: string, --tests, --i8-esimd: string = 'AUTO', --slow-iq] {
+export def "strata build" [
+    --jobs(-j): int = 4
+    --aot: string
+    --tests
+    --i8-esimd: string = 'AUTO'
+    --slow-iq
+] {
     check-root
     if $jobs < 1 { error make {msg: 'jobs must be positive'} }
     intel icpx --version
-    let dir = ($ROOT | path join $BUILD)
+    let dir = $ROOT | path join $BUILD
     let parity = if $tests { 'ON' } else { 'OFF' }
     let target = $aot | default ''
     if $i8_esimd not-in [AUTO ON OFF] { error make {msg: '--i8-esimd must be AUTO, ON or OFF'} }
-    let source = ($ROOT | path join engine sycl)
-    let cmake_source = (open --raw ($source | path join CMakeLists.txt))
+    let source = $ROOT | path join engine sycl
+    let cmake_source = open --raw ($source | path join CMakeLists.txt)
     mut opts = [
         -DCMAKE_BUILD_TYPE=Release
         -DCMAKE_C_COMPILER=icx
@@ -204,7 +230,15 @@ export def "strata build" [--jobs(-j): int = 4, --aot: string, --tests, --i8-esi
     if $tests {
         intel cmake --build $dir --parallel ($jobs | into string)
     } else {
-        intel cmake --build $dir --target strata --parallel ($jobs | into string)
+        (intel
+            cmake
+            --build
+            $dir
+            --target
+            strata
+            --parallel
+            ($jobs | into string)
+        )
     }
     if not (binary | path exists) { error make {msg: 'Build did not produce build-sycl/strata'} }
     intel (binary) --version
@@ -212,7 +246,13 @@ export def "strata build" [--jobs(-j): int = 4, --aot: string, --tests, --i8-esi
 
 export def "strata test" [] {
     check-root
-    intel ctest --test-dir ($ROOT | path join $BUILD) --output-on-failure --no-tests=error
+    (intel
+        ctest
+        --test-dir
+        ($ROOT | path join $BUILD)
+        --output-on-failure
+        --no-tests=error
+    )
 }
 
 export def "strata status" [] {
@@ -233,8 +273,8 @@ export def --wrapped "strata engine" [...args: string] {
 # own CLI flags. Inspect `strata server --help` first. Model preparation is separate.
 export def --wrapped "strata server" [...args: string] {
     check-root
-    let py = ($ROOT | path join .venv bin python)
-    let server = ($ROOT | path join engine sycl serve server_intel.py)
+    let py = $ROOT | path join .venv bin python
+    let server = $ROOT | path join engine sycl serve server_intel.py
     if not ($py | path exists) { error make {msg: 'Create the Python environment with strata python first.'} }
     if not ($server | path exists) { error make {msg: 'Intel server wrapper not found in checkout.'} }
     cd $ROOT
@@ -243,19 +283,38 @@ export def --wrapped "strata server" [...args: string] {
         intel $py $server ...$args
     } else {
         if (which systemd-inhibit | is-empty) {
-            error make {msg: 'systemd-inhibit missing. Install systemd or explicitly set STRATA_NO_SLEEP=0.'}
+            error make {
+                msg: 'systemd-inhibit missing. Install systemd or explicitly set STRATA_NO_SLEEP=0.'
+            }
         }
-        intel systemd-inhibit --what=sleep:handle-lid-switch --mode=block --who=Strata '--why=GPU inference active' $py $server ...$args
+        (intel
+            systemd-inhibit
+            --what=sleep:handle-lid-switch
+            --mode=block
+            --who=Strata
+            '--why=GPU inference active'
+            $py
+            $server
+            ...$args
+        )
     }
 }
 
 # Set up Python only; never invoke setup.sh (which currently rejects iGPUs).
 export def "strata python" [--requirements: path, --python: string = '3.12'] {
     check-root
-    if (which uv | is-empty) { error make {msg: 'Install uv first: https://docs.astral.sh/uv/getting-started/installation/'} }
-    let req = if $requirements == null { null } else { $requirements | path expand }
-    let venv = ($ROOT | path join .venv)
-    let py = ($venv | path join bin python)
+    if (which uv | is-empty) {
+        error make {
+            msg: 'Install uv first: https://docs.astral.sh/uv/getting-started/installation/'
+        }
+    }
+    let req = if $requirements == null {
+        null
+    } else {
+        $requirements | path expand
+    }
+    let venv = $ROOT | path join .venv
+    let py = $venv | path join bin python
     if $req != null and not ($req | path exists) { error make {msg: $"Requirements not found: ($req)"} }
     if not ($py | path exists) {
         ^uv venv --python $python $venv
@@ -281,18 +340,35 @@ export def --wrapped "strata config" [name: string, tokenizer: path, ...engine_a
     if not ($name =~ '^[a-zA-Z0-9._-]+$') { error make {msg: 'Invalid model name'} }
     let tok = $tokenizer | path expand
     if not ($tok | path exists) { error make {msg: $"Tokenizer not found: ($tok)"} }
-    if ($engine_args | is-empty) { error make {msg: 'Supply model-specific engine arguments after --; see strata engine --help.'} }
+    if ($engine_args | is-empty) {
+        error make {
+            msg: 'Supply model-specific engine arguments after --; see strata engine --help.'
+        }
+    }
     let file = $ROOT | path join $"strata-($name).json"
     if ($file | path exists) { error make {msg: $"Config already exists: ($file)"} }
-    {exe: (binary), cwd: $ROOT, backend: 'sycl', model_name: $name, tokenizer: $tok, args: $engine_args, parallel: 1}
-    | to json | save $file
+    {
+        exe: (binary)
+        cwd: $ROOT
+        backend: 'sycl'
+        model_name: $name
+        tokenizer: $tok
+        args: $engine_args
+        parallel: 1
+    }
+    | to json
+    | save $file
     print $file
 }
 
 # Read an existing flag value, supporting both --flag value and --flag=value.
 def engine-option [args: list<string>, flag: string] {
     let prefix = $"($flag)="
-    let hits = ($args | enumerate | where {|r| $r.item == $flag or ($r.item | str starts-with $prefix) })
+    let hits = (
+        $args
+        | enumerate
+        | where {|r| $r.item == $flag or ($r.item | str starts-with $prefix) }
+    )
     if ($hits | is-empty) { return null }
     if ($hits | length) != 1 { error make {msg: $"Duplicate engine option: ($flag)"} }
     let hit = $hits | first
@@ -300,7 +376,9 @@ def engine-option [args: list<string>, flag: string] {
         let value = $args | get -o ($hit.index + 1)
         if $value == null or ($value | str starts-with '--') { error make {msg: $"Missing value for ($flag)"} }
         $value
-    } else { $hit.item | str replace $prefix "" }
+    } else {
+        $hit.item | str replace $prefix ""
+    }
 }
 
 # Replace an option without leaving duplicate flags in the engine command.
@@ -323,46 +401,75 @@ def set-engine-option [args: list<string>, flag: string, value: string] {
 # Do not invent a drafter path or silently enable speculative decoding on
 # unsupported models. Ordinary profiles preserve original model arguments.
 def profile-engine-args [cfg: record] {
-    let args = ($cfg.args | each {|a| $a | into string })
-    let profile = ($env.STRATA_PROFILE? | default 'balanced')
+    let args = $cfg.args | each {|a| $a | into string }
+    let profile = $env.STRATA_PROFILE? | default 'balanced'
     if $profile not-in [speculative experimental] { return $args }
 
     let existing_mtp = (engine-option $args '--mtp')
-    let mtp = ($env.STRATA_MTP_PATH? | default $existing_mtp)
+    let mtp = $env.STRATA_MTP_PATH? | default $existing_mtp
     if $mtp == null or $mtp == '' {
-        error make {msg: 'Speculative profile requires the model-compatible MTP sidecar. Use an existing --mtp config or set STRATA_MTP_PATH. Otherwise choose performance.'}
+        error make {
+            msg: 'Speculative profile requires the model-compatible MTP sidecar. Use an existing --mtp config or set STRATA_MTP_PATH. Otherwise choose performance.'
+        }
     }
-    let cwd = ($cfg.cwd? | default $ROOT)
-    let full_mtp = (if ($mtp | str starts-with '/') or ($mtp | str starts-with '~') { $mtp | path expand } else { $cwd | path join $mtp | path expand })
+    let cwd = $cfg.cwd? | default $ROOT
+    let full_mtp = (
+        if ($mtp | str starts-with '/') or ($mtp | str starts-with '~') {
+            $mtp | path expand
+        } else {
+            $cwd | path join $mtp | path expand
+        }
+    )
     if not ($full_mtp | path exists) { error make {msg: $"MTP sidecar not found: ($full_mtp)"} }
 
-    let help_result = (intel (binary) --help | complete)
+    let help_result = intel (binary) --help | complete
     let help_text = [$help_result.stdout $help_result.stderr] | str join "\n"
     for flag in ['--mtp' '--spec' '--spec-min-p'] {
         if not ($help_text | str contains $flag) {
-            error make {msg: $"Cannot verify ($flag) in this engine help. Use performance or inspect strata engine --help."}
+            error make {
+                msg: $"Cannot verify ($flag) in this engine help. Use performance or inspect strata engine --help."
+            }
         }
     }
-    let depth = ($env.STRATA_SPEC_DEPTH? | default (if $profile == 'experimental' { '2' } else { '4' }) | into int)
-    let min_p = ($env.STRATA_SPEC_MIN_P? | default (engine-option $args '--spec-min-p') | default '0.5' | into float)
+    let depth = (
+        $env.STRATA_SPEC_DEPTH?
+        | default (if $profile == 'experimental' { '2' } else { '4' })
+        | into int
+    )
+    let min_p = (
+        $env.STRATA_SPEC_MIN_P?
+        | default (engine-option $args '--spec-min-p')
+        | default '0.5'
+        | into float
+    )
     if $depth < 1 or $depth > 4 { error make {msg: 'This toolkit restricts speculative depth to 1..4.'} }
     if $min_p < 0 or $min_p > 1 { error make {msg: 'STRATA_SPEC_MIN_P must be between 0 and 1.'} }
     let with_mtp = (set-engine-option $args '--mtp' $full_mtp)
-    let with_depth = (set-engine-option $with_mtp '--spec' ($depth | into string))
+    let with_depth = set-engine-option $with_mtp '--spec' ($depth | into string)
     print -e $"MTP profile: ($profile), depth=($depth), min-p=($min_p). Verify drafting is active in engine logs."
     set-engine-option $with_depth '--spec-min-p' ($min_p | into string)
 }
 
 # Prepare a separate native copy of a run config. Never overwrite the original.
 # Reject Docker paths instead of guessing host mount translations.
-def --wrapped serve-native [port: int, config?: any, ...args: string] {
+def --wrapped serve-native [port: int, config?, ...args: string] {
     check-root
     if not (binary | path exists) { error make {msg: 'Run strata build first.'} }
     let selected = if $config == null or $config == '' {
         let choices = strata configs
-        if ($choices | is-empty) { error make {msg: 'No run configs. Create one with strata config or supply an existing native JSON config.'} }
-        if ($choices | length) == 1 { $choices | first } else { $choices | input list 'Strata model config' }
-    } else { $config | path expand }
+        if ($choices | is-empty) {
+            error make {
+                msg: 'No run configs. Create one with strata config or supply an existing native JSON config.'
+            }
+        }
+        if ($choices | length) == 1 {
+            $choices | first
+        } else {
+            $choices | input list 'Strata model config'
+        }
+    } else {
+        $config | path expand
+    }
     if $selected == null { return }
     let cfg = open $selected
     if ($cfg.args? | default [] | is-empty) { error make {msg: 'Config must contain model-specific engine args.'} }
@@ -371,11 +478,13 @@ def --wrapped serve-native [port: int, config?: any, ...args: string] {
     let engine_args = (profile-engine-args $cfg)
     let paths = [$cwd $cfg.tokenizer] | append $engine_args
     if ($paths | any {|p| ($p | into string | str starts-with '/work/') }) {
-        error make {msg: 'Docker /work paths found. Convert model, tokenizer and cwd paths to absolute native host paths first.'}
+        error make {
+            msg: 'Docker /work paths found. Convert model, tokenizer and cwd paths to absolute native host paths first.'
+        }
     }
     # Keep config in its original directory so config-relative paths retain meaning.
     let native = $selected | path dirname | path join $"(($selected | path parse).stem).native.json"
-    let native_env = (runtime-env ($cfg.env? | default {}))
+    let native_env = runtime-env ($cfg.env? | default {})
     $cfg | upsert args $engine_args | upsert exe (binary) | upsert backend 'sycl' | upsert env $native_env | upsert parallel 1 | to json | save -f $native
     print $"Native Strata: (binary)"
     print $"Profile: ($env.STRATA_PROFILE? | default 'balanced')"
@@ -400,7 +509,9 @@ def --wrapped model-prep [...args: string] {
     ^$py $helper ...$args
 }
 
-export def "strata catalog" [] { model-prep catalog | from json }
+export def "strata catalog" [] {
+    model-prep catalog | from json
+}
 
 export def --wrapped "strata download" [...args: string] { model-prep download ...$args }
 
@@ -408,15 +519,23 @@ export def --wrapped "strata download" [...args: string] { model-prep download .
 export def "strata audit" [] {
     check-root
     print '=== BUILD CACHE ==='
-    let cache = ($ROOT | path join $BUILD CMakeCache.txt)
+    let cache = $ROOT | path join $BUILD CMakeCache.txt
     if ($cache | path exists) {
-        open --raw $cache | lines
+        open --raw $cache
+        | lines
         | where {|l| $l =~ '^(STRATA_|CMAKE_BUILD_TYPE:|CMAKE_CXX_COMPILER:|CMAKE_CXX_FLAGS_RELEASE:|MKL_)'}
-        | str join "\n" | print
+        | str join "\n"
+        | print
     } else { print 'No CMake cache; run strata build.' }
     print '=== LOCAL BUILD OPTION SUPPORT ==='
-    let src = (open --raw ($ROOT | path join engine sycl CMakeLists.txt))
-    for name in [STRATA_SYCL_AOT STRATA_SYCL_PARITY STRATA_SYCL_I8_ESIMD STRATA_SYCL_IQ_DECODE_FAST STRATA_GEOMETRY] {
+    let src = open --raw ($ROOT | path join engine sycl CMakeLists.txt)
+    for name in [
+        STRATA_SYCL_AOT
+        STRATA_SYCL_PARITY
+        STRATA_SYCL_I8_ESIMD
+        STRATA_SYCL_IQ_DECODE_FAST
+        STRATA_GEOMETRY
+    ] {
         print {option: $name, present: ($src | str contains $name)}
     }
     print '=== DEFAULT RUNTIME (before model config overrides) ==='
@@ -431,15 +550,26 @@ export def "strata audit" [] {
 
 # Measure end-to-end non-streaming completion on an already running server.
 # Prompt token counts come from the API, not an assumed word/token conversion.
-export def "strata bench" [--port: int = 8080, --gen: int = 256, --words: int = 512, --repeats: int = 3] {
+export def "strata bench" [
+    --port: int = 8080
+    --gen: int = 256
+    --words: int = 512
+    --repeats: int = 3
+] {
     if $gen < 1 or $words < 1 or $repeats < 1 { error make {msg: 'gen, words and repeats must be positive'} }
     let base = $"http://127.0.0.1:($port)/v1"
-    let key = ($env.STRATA_API_KEY? | default 'none')
+    let key = $env.STRATA_API_KEY? | default 'none'
     let headers = [Authorization $"Bearer ($key)"]
-    let models = (http get --headers $headers $"($base)/models" | get data)
+    let models = http get --headers $headers $"($base)/models" | get data
     if ($models | is-empty) { error make {msg: 'No served models'} }
-    let model = ($models | first | get id)
-    let prompt = ((1..$words | each {|n| $"Item ($n): explain the tradeoffs of a simple software design." } | str join "\n") + "\nWrite a detailed technical explanation.")
+    let model = $models | first | get id
+    let prompt = (
+        (
+            1..$words
+            | each {|n| $"Item ($n): explain the tradeoffs of a simple software design." }
+            | str join "\n"
+        ) + "\nWrite a detailed technical explanation."
+    )
     1..$repeats | each {|run|
         let start = (date now)
         let result = (http post --headers $headers --content-type application/json --max-time 30min $"($base)/chat/completions" {
@@ -449,8 +579,8 @@ export def "strata bench" [--port: int = 8080, --gen: int = 256, --words: int = 
             max_tokens: $gen
             stream: false
         })
-        let elapsed = ((((date now) - $start) | into int) / 1000000000)
-        let tokens = ($result.usage?.completion_tokens? | default null)
+        let elapsed = (((date now) - $start) | into int) / 1000000000
+        let tokens = $result.usage?.completion_tokens? | default null
         {
             run: $run
             model: $model
@@ -478,21 +608,37 @@ def --wrapped main [action: string = 'help', ...args: string] {
         'catalog' => { model-prep catalog }
         'download' => { strata download ...$args }
         'python' => {
-            if ($args | is-not-empty) { error make {msg: 'For Python options: cd to Strata, use toolkit.nu *, then strata python --help'} }
+            if ($args | is-not-empty) {
+                error make {
+                    msg: 'For Python options: cd to Strata, use toolkit.nu *, then strata python --help'
+                }
+            }
             strata python
         }
         'build' => {
-            if ($args | is-not-empty) { error make {msg: 'For build options: cd to Strata, use toolkit.nu *, then strata build --help'} }
+            if ($args | is-not-empty) {
+                error make {
+                    msg: 'For build options: cd to Strata, use toolkit.nu *, then strata build --help'
+                }
+            }
             strata build
         }
         'config' => {
             if ($args | length) < 2 { error make {msg: 'Usage: config <name> <tokenizer> ...engine_args'} }
-            strata config ($args | get 0) ($args | get 1) ...($args | skip 2)
+            (strata config
+                ($args | get 0)
+                ($args | get 1)
+                ...($args | skip 2)
+            )
         }
         'audit' => { strata audit }
         'profiles' => { strata profiles }
         'bench' => {
-            if ($args | is-not-empty) { error make {msg: 'For benchmark options: cd to Strata, use toolkit.nu *, then strata bench --help'} }
+            if ($args | is-not-empty) {
+                error make {
+                    msg: 'For benchmark options: cd to Strata, use toolkit.nu *, then strata bench --help'
+                }
+            }
             strata bench
         }
         'doctor' => { strata doctor }
