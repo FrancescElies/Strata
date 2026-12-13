@@ -94,4 +94,69 @@ def main():
     tag = legacy if (ROOT / f'strata-{legacy}.json').exists() or (data_base / 'models' / legacy).exists() or (data_base / 'packs' / legacy).exists() else row['name']
     data = a.data_dir.expanduser().resolve()
     folder = a.gguf_dir.expanduser().resolve() if a.gguf_dir else data / 'models' / tag
+    pack = data / 'packs' / tag
+    cfg_path = ROOT / f'strata-{tag}.json'
+    binary = ROOT / 'build-sycl' / 'strata'
+    shards = (S.gguf_dir_shards(folder, fam, model) if a.gguf_dir else
+              [folder / S.model_file(fam, model, i) for i in range(1, S.model_shards(fam, model) + 1)])
+    print(json.dumps({'model': row, 'files': [str(s) for s in shards], 'pack': str(pack),
+                      'config': str(cfg_path), 'context': a.ctx, 'kv': a.kv}, indent=2), flush=True)
+    if a.dry_run:
+        return
+    if not binary.is_file():
+        p.error(f'Missing {binary}; run strata build first')
+    if cfg_path.exists() and not a.force_config:
+        p.error(f'{cfg_path} exists; use --force-config to replace it (backup retained)')
+    if a.gguf_dir:
+        if not all(s.is_file() for s in shards):
+            p.error('Local GGUF set is incomplete; see the listed paths')
+    else:
+        folder.mkdir(parents=True, exist_ok=True)
+        # Upstream resumable downloader, pinned URLs and verification routines.
+        opts = SimpleNamespace(models_dir=str(data / 'models'))
+        missing = sum(s.stat().st_size for s in shards if s.is_file()) / 1e9
+        partial = sum(s.with_name(s.name + '.part').stat().st_size for s in shards if not s.is_file() and s.with_name(s.name + '.part').is_file()) / 1e9
+        need = max(0, (row['download_gb'] or 0) - missing - partial) + 8
+        if shutil.disk_usage(folder).free / 1e9 < need:
+            p.error(f'Need approximately {need:.1f} GB free for remaining download and packing')
+        if hasattr(S, 'fetch_gguf_shards'):
+            S.fetch_gguf_shards(opts, family, fam, model, shards, folder)
+        else:
+            for s in shards:
+                S.download(S.model_hf(fam, model) + s.name, s)
+        S.check_shards(shards)
+    # The documented pack-only entry point does not detect GPUs or build an engine.
+    subprocess.run([sys.executable, str(SRC / 'setup.py'), '--prepare-pack', str(pack),
+                    '--gguf-dir', str(folder), '--family', family, '--model', model], check=True, cwd=ROOT)
+    notes = []
+    cfg, problems = adopt.plan(family=family, model=model, model_dir=folder, data_dir=data,
+                               src=SRC, context=a.ctx, kv=a.kv, model_name=tag,
+                               family_def=fam, log=data / f'{tag}.log', backend='sycl',
+                               vram_gb=0.0, notes=notes, pack_name=tag)
+    if cfg is None:
+        p.error('; '.join(problems))
+    if cfg.get('exe') != 'component:strata-engine':
+        p.error(f'Unexpected engine {cfg.get("exe")}; refusing to use wrong binary')
+    args = cfg['args']
+    for flag in ('--resident-experts', '--mmap-experts', '--stream-experts'):
+        while flag in args:
+            args.remove(flag)
+    if '--kv-resident' in args:
+        i = args.index('--kv-resident'); del args[i:i+2]
+    args.append('--stream-experts')
+    cfg.update(exe=str(binary), parallel=1, host='127.0.0.1', port=8080)
+    cfg['env'] = {**cfg.get('env', {}), 'STRATA_UMA':'1',
+                  'STRATA_UMA_HEADROOM_GIB':os.environ.get('STRATA_UMA_HEADROOM_GIB','6'),
+                  'ONEAPI_DEVICE_SELECTOR':'level_zero:gpu', 'SYCL_CACHE_PERSISTENT':'0',
+                  'STRATA_VERIFY_DEVICE_PLAN':'1', 'ZES_ENABLE_SYSMAN':'1'}
+    if cfg_path.exists():
+        shutil.copy2(cfg_path, cfg_path.with_suffix('.json.bak'))
+    temp = cfg_path.with_suffix('.json.tmp')
+    temp.write_text(json.dumps(cfg, indent=2) + '\n')
+    temp.replace(cfg_path)
+    for note in notes:
+        print(note)
+    print(f'Prepared: {cfg_path}\nStart: ai llm strata {cfg_path}')
 
+if __name__ == '__main__':
+    main()
