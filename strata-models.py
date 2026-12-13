@@ -113,13 +113,14 @@ def defaults_table() -> str:
     made_for = {'Compact': '12 GiB graphics card', 'Balanced': '24 GiB graphics card',
                 'Ultra': '32 GiB graphics card'}
     size = lambda n: ((Q.FILES.get(n) or (0, ''))[0] or 0) / 1e9  # noqa: E731
-    lines = ['Qwen4-35B-A3B - Strata packs (pack size from the README; on disk adds the PLE table, MTP and Vision)',
+    lines = ['Qwen4-35B-A3B - Strata packs (pack size from the README; on disk adds the PLE table and MTP; add --vision for the Vision encoder)',
              '',
              '  Pack              Pack GB   On disk GB   Made for',
              '  ----------------  -------   ----------   ---------------------']
     for b in Q.BUILDS:
         pack = size(Q.MODEL_FILES[b])
-        total = pack + size(Q.PLE_FILES[Q.DEFAULT_PLE]) + size(Q.MTP_FILE) + size(Q.VISION_FILE)
+        # Vision is not part of the default download (--vision), so it is not in "On disk".
+        total = pack + size(Q.PLE_FILES[Q.DEFAULT_PLE]) + size(Q.MTP_FILE)
         mark = '  <- default' if b == pick else ''
         lines.append(f'  Strata {b:<9}  {pack:7.2f}   {total:10.2f}   {made_for.get(b, Q.BUILD_ABOUT.get(b, ""))}{mark}')
     lines += ['', f'  Default: Strata {pick} ({why})']
@@ -131,15 +132,16 @@ def default_name() -> str:
 
 
 def qwen4_download(a, row) -> None:
-    """Strata's own Qwen4 packs: a `.strata` build plus the PLE table and the MTP/Vision sidecars,
-    fetched from the pinned sources the upstream family module lists."""
+    """Strata's own Qwen4 packs: a `.strata` build plus the PLE table and the MTP sidecar, fetched from
+    the pinned sources the upstream family module lists.  The Vision encoder (0.89 GB, 0.83 GiB resident)
+    is not fetched unless asked for: on a unified pool it is the first thing to cut."""
     from strata_control import qwen4_family as Q
     build = getattr(a, 'build', None) or row['quant']
     if build not in Q.BUILDS:
         build = Q.DEFAULT_BUILD
     ple = getattr(a, 'ple', None) or Q.DEFAULT_PLE
     names = [Q.MODEL_FILES[build], Q.PLE_FILES[ple]]
-    if not getattr(a, 'no_vision', False):
+    if getattr(a, 'vision', False) and not getattr(a, 'no_vision', False):
         names.append(Q.VISION_FILE)
     if not getattr(a, 'no_mtp', False):
         names.append(Q.MTP_FILE)
@@ -222,9 +224,13 @@ def main():
     d.add_argument('--build', choices=('Compact', 'Balanced', 'Ultra'), help='Strata pack tier (default: the fit rule)')
     d.add_argument('--ple', choices=('Q4', 'Q8'), help='PLE table quantization (default Q4)')
     d.add_argument('--no-mtp', action='store_true', help='Skip the MTP sidecar')
-    d.add_argument('--no-vision', action='store_true', help='Skip the Vision sidecar')
+    d.add_argument('--vision', action='store_true', help='Also fetch the Vision encoder (not fetched by default)')
+    d.add_argument('--no-vision', action='store_true', help='Deprecated: Vision is off unless --vision is given')
     d.add_argument('--ctx', type=int, default=8192)
     d.add_argument('--kv', choices=('int8', 'fp16'), default='int8')
+    d.add_argument('--ple-io', choices=('auto', 'direct', 'ram', 'mmap'), default='mmap',
+                   help='PLE table I/O in the prepared config: mmap = page-cached and evictable (default), '
+                        'ram = locked in RAM, direct = always read from the drive, auto = the engine decides')
     d.add_argument('--data-dir', type=Path, default=data_dir(), help='Packs and run configs (derived artifacts)')
     d.add_argument('--models-root', type=Path, default=models_root(), help='GGUF shards; shared with the llama.cpp toolkit')
     d.add_argument('--gguf-dir', type=Path, help='Reuse the matching complete local GGUF set')
@@ -315,10 +321,18 @@ def main():
     if '--kv-resident' in args:
         i = args.index('--kv-resident'); del args[i:i+2]
     args.append('--stream-experts')
+    # The PLE table (10.7 GiB on Qwen4) is the one big resident the engine can do without: `--ple-io mmap`
+    # keeps it in page cache, unlocked, so its pages are evictable instead of pinned (the lock buys 2-3% of
+    # prompt speed) and the RAM headroom stays with the experts and the K/V.  `auto` would lock it here.
+    ple_io = getattr(a, 'ple_io', None) or 'mmap'
+    if '--ple-io' not in args:
+        args.extend(['--ple-io', ple_io])
     cfg.update(exe=str(binary), parallel=1, host='127.0.0.1', port=8080)
     cfg['env'] = {**cfg.get('env', {}), 'STRATA_UMA':'1',
-                  'STRATA_UMA_HEADROOM_GIB':os.environ.get('STRATA_UMA_HEADROOM_GIB','6'),
-                  'ONEAPI_DEVICE_SELECTOR':'level_zero:gpu', 'SYCL_CACHE_PERSISTENT':'0',
+                  # 4 GiB of UMA headroom (the fit rule assumes 8, which this class of pool never has);
+                  # the SYCL cache is persisted so a restart does not reJIT every kernel.
+                  'STRATA_UMA_HEADROOM_GIB':os.environ.get('STRATA_UMA_HEADROOM_GIB','4'),
+                  'ONEAPI_DEVICE_SELECTOR':'level_zero:gpu', 'SYCL_CACHE_PERSISTENT':'1',
                   'STRATA_VERIFY_DEVICE_PLAN':'1', 'ZES_ENABLE_SYSMAN':'1'}
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     if cfg_path.exists():
