@@ -16,6 +16,17 @@ def llama-toolkit-path [] {
     if ($file | path exists) { $file } else { null }
 }
 
+# One model root, shared with the llama.cpp toolkit; derived artifacts live beside it.
+def models-root [] {
+    $env.LLM_MODELS_ROOT? | default ($env.HOME | path join models) | path expand
+}
+
+def data-dir [] {
+    $env.STRATA_DATA_DIR? | default (models-root | path join strata-data) | path expand
+}
+
+def config-dir [] { data-dir | path join configs }
+
 # Install Intel oneAPI compiler and MKL through the llama.cpp toolkit.
 export def --env "strata oneapi-install" [] {
     let toolkit = llama-toolkit-path
@@ -359,10 +370,15 @@ export def "strata python" [--requirements: path, --python: string = '3.12'] {
     ^$py --version
 }
 
-# List native run configurations by filename. Do not mix with llama.cpp GGUF folders.
+# List native run configurations: shared data dir first, legacy checkout configs after it
+# (same filename in both places keeps the new one). Do not mix with llama.cpp GGUF folders.
 export def "strata configs" [] {
-    glob ($ROOT | path join 'strata-*.json')
+    let found = (glob ((config-dir) | path join 'strata-*.json'))
+    | append (glob ($ROOT | path join 'strata-*.json'))
     | where {|p| not ($p | str ends-with '.native.json') }
+    let rows = ($found | each {|p| {name: ($p | path basename), path: $p} })
+    if ($rows | is-empty) { return [] }
+    $rows | uniq-by name | get path
 }
 
 # Create a native run config from explicit engine arguments and a tokenizer folder.
@@ -377,8 +393,12 @@ export def --wrapped "strata config" [name: string, tokenizer: path, ...engine_a
             msg: 'Supply model-specific engine arguments after --; see strata engine --help.'
         }
     }
-    let file = $ROOT | path join $"strata-($name).json"
-    if ($file | path exists) { error make {msg: $"Config already exists: ($file)"} }
+    let file = config-dir | path join $"strata-($name).json"
+    let legacy = $ROOT | path join $"strata-($name).json"
+    if ($file | path exists) or ($legacy | path exists) {
+        error make {msg: $"Config already exists: ($file)"}
+    }
+    mkdir (config-dir)
     {
         exe: (binary)
         cwd: $ROOT

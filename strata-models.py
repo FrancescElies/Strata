@@ -23,17 +23,66 @@ PREFIX = {'qwen': 'qwen3.8-flash-next-ista',
           'gyro': 'qwen3.8-flash-next-gyro', 'nvfp4': 'qwen3.8-flash-next-nvfp4',
           'qwen36': 'qwen3.6-35b-a3b', 'ornith': 'ornith-1.5-35b-a3b'}
 
+
+def models_root() -> Path:
+    """Where model bytes live: one root shared with the llama.cpp toolkit, so a set already
+    downloaded by `ai llm download` is reused through --gguf-dir instead of fetched twice."""
+    return Path(os.environ.get('LLM_MODELS_ROOT') or Path.home() / 'models').expanduser()
+
+
+def data_dir() -> Path:
+    """Derived artifacts only (packs, run configs), never the GGUF bytes themselves."""
+    return Path(os.environ.get('STRATA_DATA_DIR') or models_root() / 'strata-data').expanduser()
+
+
+def shard_files(fam, model):
+    """Published shard names, or None for families whose GGUF recipe lives outside setup.py."""
+    try:
+        return [S.model_file(fam, model, i) for i in range(1, S.model_shards(fam, model) + 1)]
+    except (KeyError, TypeError):
+        return None
+
+
+def row_tag(row, data: Path, models: Path) -> str:
+    """Keep the legacy folder/config name when one already exists, else use the catalogue name."""
+    legacy = row['legacy_name']
+    for p in (ROOT / f'strata-{legacy}.json', data / 'packs' / legacy,
+              data / 'configs' / f'strata-{legacy}.json', data / 'models' / legacy,
+              models / legacy):
+        if p.exists():
+            return legacy
+    return row['name']
+
+
+def verify_local_set(shards, fam, model, deep=False):
+    """Refuse a --gguf-dir that would silently adopt another quant or a truncated shard."""
+    first = shards[0]
+    want = S.model_file(fam, model, 1)
+    if first.name != want and S.model_quant(model).lower() not in first.name.lower():
+        raise SystemExit(f'{first.name} in {first.parent} is not the {S.model_quant(model)} this entry prepares '
+                         f'({want}); pick the matching catalogue row, or let it download into {first.parent}')
+    pins = fam.get('sha256') or {}
+    bad = [s.name for s in shards if s.name in pins and s.stat().st_size != pins[s.name][0]]
+    if bad:
+        raise SystemExit(f'Size mismatch for {", ".join(bad)} in {first.parent}; the checkout pins other bytes')
+    if deep:
+        S.check_shards(shards)
+
 def catalog():
     rows = []
     def add(family, fam, model, info, engine, supported):
         legacy = f'{family}-{model.lower()}'
         name = f'{PREFIX.get(family, family)}-{model.lower()}'
-        configured = next((str(p) for p in (ROOT / f'strata-{name}.json', ROOT / f'strata-{legacy}.json') if p.is_file()), None)
+        files = shard_files(fam, model)
+        try:
+            pack_gb = round(sum((fam.get('sha256') or {})[f][0] for f in files) / 1e9, 2) if files else None
+        except (KeyError, IndexError):
+            pack_gb = None
         rows.append(dict(name=name, model=fam.get('title', family), family=family,
                          quant=model, engine=engine, native_prepare=supported,
                          download_gb=info.get('download_gb'), weight_arena_gb=info.get('arena_gb'),
-                         upstream_ram_gb=info.get('ram_gb'), configured=configured is not None,
-                         config=configured, legacy_name=legacy,
+                         upstream_ram_gb=info.get('ram_gb'), package_gb=pack_gb,
+                         files=files, legacy_name=legacy,
                          note=('Existing native recipe; runtime fit unverified' if supported else
                                'NVIDIA only' if info.get('nvidia_only') else
                                'Native preparation not implemented for this variant'),
@@ -60,6 +109,14 @@ def catalog():
                     if isinstance(entry, (tuple, list)) and isinstance(entry[0], int):
                         info['download_gb'] = round(entry[0] / 1e9, 2)
                 add(family, fam, model, info, engine, False)
+    # Resolve current on-disk paths once so callers (ai-tools) never recompute them.
+    data, models = data_dir(), models_root()
+    for r in rows:
+        tag = row_tag(r, data, models)
+        cfg = next((p for p in (data / 'configs' / f'strata-{tag}.json', ROOT / f'strata-{tag}.json') if p.is_file()), None)
+        r.update(tag=tag, config=str(cfg) if cfg else None, configured=cfg is not None,
+                 models_dir=str(models / tag), pack=str(data / 'packs' / tag),
+                 data_dir=str(data), models_root=str(models))
     return sorted(rows, key=lambda r: (r['model'], r['name']))
 
 def main():
@@ -70,10 +127,12 @@ def main():
     d.add_argument('name')
     d.add_argument('--ctx', type=int, default=8192)
     d.add_argument('--kv', choices=('int8', 'fp16'), default='int8')
-    d.add_argument('--data-dir', type=Path, default=Path.home() / 'models' / 'strata-data')
+    d.add_argument('--data-dir', type=Path, default=data_dir(), help='Packs and run configs (derived artifacts)')
+    d.add_argument('--models-root', type=Path, default=models_root(), help='GGUF shards; shared with the llama.cpp toolkit')
     d.add_argument('--gguf-dir', type=Path, help='Reuse the matching complete local GGUF set')
     d.add_argument('--dry-run', action='store_true')
     d.add_argument('--force-config', action='store_true')
+    d.add_argument('--verify-sha', action='store_true', help='Hash every shard instead of checking pinned sizes only')
     a = p.parse_args()
     rows = catalog()
     if a.action == 'catalog':
@@ -91,10 +150,14 @@ def main():
     # Preserve existing on-disk paths and configs for legacy installations.
     legacy = row['legacy_name']
     data = a.data_dir.expanduser().resolve()
-    tag = legacy if (ROOT / f'strata-{legacy}.json').exists() or (data / 'models' / legacy).exists() or (data / 'packs' / legacy).exists() else row['name']
-    folder = a.gguf_dir.expanduser().resolve() if a.gguf_dir else data / 'models' / tag
+    models = a.models_root.expanduser().resolve()
+    tag = row_tag(row, data, models)
+    # Pre-unification installs kept the shards under data/models/<tag>: keep using them, do not move 20 GB.
+    legacy_folder = data / 'models' / tag
+    folder = a.gguf_dir.expanduser().resolve() if a.gguf_dir else (legacy_folder if legacy_folder.exists() else models / tag)
     pack = data / 'packs' / tag
-    cfg_path = ROOT / f'strata-{tag}.json'
+    # Run configs are derived artifacts: out of the git checkout, next to the packs.
+    cfg_path = data / 'configs' / f'strata-{tag}.json'
     binary = ROOT / 'build-sycl' / 'strata'
     shards = (S.gguf_dir_shards(folder, fam, model) if a.gguf_dir else
               [folder / S.model_file(fam, model, i) for i in range(1, S.model_shards(fam, model) + 1)])
@@ -109,10 +172,12 @@ def main():
     if a.gguf_dir:
         if not all(s.is_file() for s in shards):
             p.error('Local GGUF set is incomplete; see the listed paths')
+        verify_local_set(shards, fam, model, a.verify_sha)
     else:
         folder.mkdir(parents=True, exist_ok=True)
         # Upstream resumable downloader, pinned URLs and verification routines.
-        opts = SimpleNamespace(models_dir=str(data / 'models'))
+        # The shard-2 hardlink scan looks across sibling model folders, so give it the shared root.
+        opts = SimpleNamespace(models_dir=str(models))
         present = sum(s.stat().st_size for s in shards if s.is_file()) / 1e9
         partial = sum(s.with_name(s.name + '.part').stat().st_size for s in shards if not s.is_file() and s.with_name(s.name + '.part').is_file()) / 1e9
         need = max(0, (row['download_gb'] or 0) - present - partial) + 8
@@ -148,6 +213,7 @@ def main():
                   'STRATA_UMA_HEADROOM_GIB':os.environ.get('STRATA_UMA_HEADROOM_GIB','6'),
                   'ONEAPI_DEVICE_SELECTOR':'level_zero:gpu', 'SYCL_CACHE_PERSISTENT':'0',
                   'STRATA_VERIFY_DEVICE_PLAN':'1', 'ZES_ENABLE_SYSMAN':'1'}
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
     if cfg_path.exists():
         shutil.copy2(cfg_path, cfg_path.with_suffix('.json.bak'))
     temp = cfg_path.with_suffix('.json.tmp')
@@ -155,6 +221,9 @@ def main():
     temp.replace(cfg_path)
     for note in notes:
         print(note)
+    stale = ROOT / f'strata-{tag}.json'
+    if stale.exists():
+        print(f'Note: legacy config left in the checkout ({stale}); the toolkit now reads {cfg_path}')
     print(f'Prepared: {cfg_path}\nStart: ai llm strata {cfg_path}')
 
 if __name__ == '__main__':
