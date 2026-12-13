@@ -78,6 +78,9 @@ def runtime-defaults [] {
         'balanced' => '6'
         'conservative' => '8'
         'warm-cache' => '6'
+        'performance' => '4'
+        'speculative' => '4'
+        'experimental' => '4'
         _ => { error make {msg: $"Unknown STRATA_PROFILE: ($profile)"} }
     }
     {
@@ -92,7 +95,9 @@ def runtime-defaults [] {
 
 def runtime-env [configured: record = {}] {
     let defaults = runtime-defaults
-    let merged = ($defaults | merge $configured)
+    # A selected profile controls its own memory/cache settings, even if a
+    # generated model config contains the old default values.
+    let merged = ($defaults | merge $configured | upsert STRATA_UMA_HEADROOM_GIB $defaults.STRATA_UMA_HEADROOM_GIB | upsert SYCL_CACHE_PERSISTENT $defaults.SYCL_CACHE_PERSISTENT)
     let overrides = (
         $defaults | columns | reduce -f {} {|key, acc|
             let value = ($env | get -o $key)
@@ -110,12 +115,15 @@ export def "strata profiles" [] {
         [balanced 6 false 'Default UMA profile']
         [conservative 8 false 'More memory reserved for the OS']
         [warm-cache 6 true 'Test persistent JIT cache for faster startup']
+        [performance 4 false 'More memory available for expert residency']
+        [speculative 4 false 'MTP draft depth 4; requires compatible sidecar']
+        [experimental 4 false 'MTP draft depth 2; compare against speculative']
     ]
 }
 
 export def --env "strata use-profile" [name: string] {
-    if $name not-in [balanced conservative warm-cache] {
-        error make {msg: 'Choose balanced, conservative or warm-cache'}
+    if $name not-in [balanced conservative warm-cache performance speculative experimental] {
+        error make {msg: 'Choose balanced, conservative, warm-cache, performance, speculative or experimental'}
     }
     $env.STRATA_PROFILE = $name
     runtime-env
@@ -281,6 +289,70 @@ export def --wrapped "strata config" [name: string, tokenizer: path, ...engine_a
     print $file
 }
 
+# Read an existing flag value, supporting both --flag value and --flag=value.
+def engine-option [args: list<string>, flag: string] {
+    let prefix = $"($flag)="
+    let hits = ($args | enumerate | where {|r| $r.item == $flag or ($r.item | str starts-with $prefix) })
+    if ($hits | is-empty) { return null }
+    if ($hits | length) != 1 { error make {msg: $"Duplicate engine option: ($flag)"} }
+    let hit = $hits | first
+    if $hit.item == $flag {
+        let value = $args | get -o ($hit.index + 1)
+        if $value == null or ($value | str starts-with '--') { error make {msg: $"Missing value for ($flag)"} }
+        $value
+    } else { $hit.item | str replace $prefix "" }
+}
+
+# Replace an option without leaving duplicate flags in the engine command.
+def set-engine-option [args: list<string>, flag: string, value: string] {
+    let prefix = $"($flag)="
+    mut out = []
+    mut skip = false
+    for arg in $args {
+        if $skip {
+            $skip = false
+        } else if $arg == $flag {
+            $skip = true
+        } else if not ($arg | str starts-with $prefix) {
+            $out = ($out | append $arg)
+        }
+    }
+    $out | append [$flag $value]
+}
+
+# Do not invent a drafter path or silently enable speculative decoding on
+# unsupported models. Ordinary profiles preserve original model arguments.
+def profile-engine-args [cfg: record] {
+    let args = ($cfg.args | each {|a| $a | into string })
+    let profile = ($env.STRATA_PROFILE? | default 'balanced')
+    if $profile not-in [speculative experimental] { return $args }
+
+    let existing_mtp = (engine-option $args '--mtp')
+    let mtp = ($env.STRATA_MTP_PATH? | default $existing_mtp)
+    if $mtp == null or $mtp == '' {
+        error make {msg: 'Speculative profile requires the model-compatible MTP sidecar. Use an existing --mtp config or set STRATA_MTP_PATH. Otherwise choose performance.'}
+    }
+    let cwd = ($cfg.cwd? | default $ROOT)
+    let full_mtp = (if ($mtp | str starts-with '/') or ($mtp | str starts-with '~') { $mtp | path expand } else { $cwd | path join $mtp | path expand })
+    if not ($full_mtp | path exists) { error make {msg: $"MTP sidecar not found: ($full_mtp)"} }
+
+    let help_result = (intel (binary) --help | complete)
+    let help_text = [$help_result.stdout $help_result.stderr] | str join "\n"
+    for flag in ['--mtp' '--spec' '--spec-min-p'] {
+        if not ($help_text | str contains $flag) {
+            error make {msg: $"Cannot verify ($flag) in this engine help. Use performance or inspect strata engine --help."}
+        }
+    }
+    let depth = ($env.STRATA_SPEC_DEPTH? | default (if $profile == 'experimental' { '2' } else { '4' }) | into int)
+    let min_p = ($env.STRATA_SPEC_MIN_P? | default (engine-option $args '--spec-min-p') | default '0.5' | into float)
+    if $depth < 1 or $depth > 4 { error make {msg: 'This toolkit restricts speculative depth to 1..4.'} }
+    if $min_p < 0 or $min_p > 1 { error make {msg: 'STRATA_SPEC_MIN_P must be between 0 and 1.'} }
+    let with_mtp = (set-engine-option $args '--mtp' $full_mtp)
+    let with_depth = (set-engine-option $with_mtp '--spec' ($depth | into string))
+    print -e $"MTP profile: ($profile), depth=($depth), min-p=($min_p). Verify drafting is active in engine logs."
+    set-engine-option $with_depth '--spec-min-p' ($min_p | into string)
+}
+
 # Prepare a separate native copy of a run config. Never overwrite the original.
 # Reject Docker paths instead of guessing host mount translations.
 def --wrapped serve-native [port: int, config?: any, ...args: string] {
@@ -296,15 +368,18 @@ def --wrapped serve-native [port: int, config?: any, ...args: string] {
     if ($cfg.args? | default [] | is-empty) { error make {msg: 'Config must contain model-specific engine args.'} }
     if ($cfg.tokenizer? | default '' | is-empty) { error make {msg: 'Config must specify a tokenizer directory.'} }
     let cwd = $cfg.cwd? | default $ROOT
-    let paths = [$cwd $cfg.tokenizer] | append $cfg.args
+    let engine_args = (profile-engine-args $cfg)
+    let paths = [$cwd $cfg.tokenizer] | append $engine_args
     if ($paths | any {|p| ($p | into string | str starts-with '/work/') }) {
         error make {msg: 'Docker /work paths found. Convert model, tokenizer and cwd paths to absolute native host paths first.'}
     }
     # Keep config in its original directory so config-relative paths retain meaning.
     let native = $selected | path dirname | path join $"(($selected | path parse).stem).native.json"
     let native_env = (runtime-env ($cfg.env? | default {}))
-    $cfg | upsert exe (binary) | upsert backend 'sycl' | upsert env $native_env | upsert parallel 1 | to json | save -f $native
+    $cfg | upsert args $engine_args | upsert exe (binary) | upsert backend 'sycl' | upsert env $native_env | upsert parallel 1 | to json | save -f $native
     print $"Native Strata: (binary)"
+    print $"Profile: ($env.STRATA_PROFILE? | default 'balanced')"
+    print $"UMA headroom: ($native_env.STRATA_UMA_HEADROOM_GIB) GiB"
     print $"Config: ($native)"
     print $"API: http://127.0.0.1:($port)/v1"
     with-env $native_env {
@@ -346,10 +421,12 @@ export def "strata audit" [] {
     }
     print '=== DEFAULT RUNTIME (before model config overrides) ==='
     print (runtime-env)
+    print '=== PERFORMANCE PROFILE ==='
+    print ($env.STRATA_PROFILE? | default 'balanced')
     print '=== DEVICE ==='
     intel sycl-ls
     print '=== SLEEP INHIBITORS ==='
-    if (which systemd-inhibit | is-not-empty) { ^systemd-inhibit --list --no-pager | detect columns --guess }
+    if (which systemd-inhibit | is-not-empty) { ^systemd-inhibit --list }
 }
 
 # Measure end-to-end non-streaming completion on an already running server.
