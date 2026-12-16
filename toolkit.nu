@@ -27,6 +27,22 @@ def data-dir [] {
 
 def config-dir [] { data-dir | path join configs }
 
+# intel, plus environment that must be set AFTER oneAPI's setvars.sh has run. setvars.sh
+# rebuilds LD_LIBRARY_PATH from its own components, so the loader path of an extracted ocloc
+# cannot be passed in beforehand: it is exported here, after the source.
+def --wrapped intel-after [extra: record, ...args: string] {
+    let setup = $env.ONEAPI_SETVARS? | default '/opt/intel/oneapi/setvars.sh' | path expand
+    if not ($setup | path exists) {
+        error make {
+            msg: $"Missing ($setup). Install oneAPI 2026.1+ or set ONEAPI_SETVARS."
+        }
+    }
+    let assigns = ($extra | transpose k v | each {|r| $"($r.k)=($r.v)" })
+    with-env (runtime-env) {
+        ^bash -c 's="$1"; shift; keep=("$@"); set --; source "$s" >&2 || exit $?; exec env "${keep[@]}"' strata-env $setup ...$assigns ...$args
+    }
+}
+
 # Install Intel oneAPI compiler and MKL through the llama.cpp toolkit.
 export def --env "strata oneapi-install" [] {
     let toolkit = llama-toolkit-path
@@ -99,6 +115,11 @@ def runtime-defaults [] {
         'experimental' => '4'
         _ => { error make {msg: $"Unknown STRATA_PROFILE: ($profile)"} }
     }
+    # Decode-side kernels worth turning on. STRATA_HC_Q8 reads the Q8_0 hyper-connections
+    # instead of BF16 copies: +8% .. +12% decode on an integrated Arc B390 (Qwen4 Compact,
+    # 3 runs per arm, all experts resident). The speed profiles ask for it; balanced keeps
+    # the engine's own default.
+    let fast = $profile in [performance speculative experimental]
     {
         ONEAPI_DEVICE_SELECTOR: 'level_zero:gpu'
         STRATA_UMA: '1'
@@ -106,6 +127,7 @@ def runtime-defaults [] {
         STRATA_VERIFY_DEVICE_PLAN: '1'
         SYCL_CACHE_PERSISTENT: (if $profile == 'warm-cache' { '1' } else { '0' })
         ZES_ENABLE_SYSMAN: '1'
+        STRATA_HC_Q8: (if $fast { '1' } else { '0' })
     }
 }
 
@@ -132,13 +154,13 @@ def runtime-env [configured: record = {}] {
 
 export def "strata profiles" [] {
     [
-        [name, headroom_gib, persistent_cache, purpose];
-        [balanced, 6, false, 'Default UMA profile']
-        [conservative, 8, false, 'More memory reserved for the OS']
-        [warm-cache, 6, true, 'Test persistent JIT cache for faster startup']
-        [performance, 4, false, 'More memory available for expert residency']
-        [speculative, 4, false, 'MTP draft depth 4; requires compatible sidecar']
-        [experimental, 4, false, 'MTP draft depth 2; compare against speculative']
+        [name, headroom_gib, persistent_cache, hc_q8, purpose];
+        [balanced, 6, false, false, 'Default UMA profile']
+        [conservative, 8, false, false, 'More memory reserved for the OS']
+        [warm-cache, 6, true, false, 'Test persistent JIT cache for faster startup']
+        [performance, 4, false, true, 'More memory for expert residency, Q8 hyper-connection read on']
+        [speculative, 4, false, true, 'MTP draft depth 4; requires compatible sidecar']
+        [experimental, 4, false, true, 'MTP draft depth 2; compare against speculative']
     ]
 }
 
@@ -169,7 +191,7 @@ def --wrapped intel [...args: string] {
         }
     }
     with-env (runtime-env) {
-        ^bash -c 'source "$1" >&2 || exit $?; shift; exec "$@"' strata-env $setup ...$args
+        ^bash -c 's="$1"; shift; keep=("$@"); set --; source "$s" >&2 || exit $?; exec "${keep[@]}"' strata-env $setup ...$args
     }
 }
 
@@ -180,15 +202,28 @@ def check-root [] {
     }
 }
 
+# The directory a geometry belongs in, so a build never clobbers another geometry's.
+def geometry-build-name [geometry: string] {
+    match $geometry {
+        'flash_next' => 'sycl'
+        'q4_lite' => 'sycl-q4'
+        _ => { 'sycl-' + ($geometry | str replace --all '_' '-') }
+    }
+}
+
+# A build name maps to one directory beside the checkout: build-<name>.
+def build-dir [name: string] {
+    if not ($name =~ '^[a-zA-Z0-9._-]+$') { error make {msg: 'Invalid build name'} }
+    if ($name | str starts-with 'build-') { $name } else { 'build-' + $name }
+}
+
 # The engine binary serve/engine/test use. STRATA_BIN wins (an absolute path, for a build of
 # another geometry), then STRATA_BUILD (build-<name> beside the checkout: 'sycl' is the
 # flash_next build from `strata build`, 'q4' the q4_lite geometry that reads .strata Q4S packs).
 def binary [] {
     if ($env.STRATA_BIN? | default '') != '' { return ($env.STRATA_BIN | path expand) }
     let build = $env.STRATA_BUILD? | default $BUILD
-    if not ($build =~ '^[a-zA-Z0-9._-]+$') { error make {msg: 'Invalid STRATA_BUILD'} }
-    let dir = if ($build | str starts-with 'build-') { $build } else { 'build-' + $build }
-    $ROOT | path join $dir strata
+    $ROOT | path join (build-dir $build) strata
 }
 
 # Build tools only. Level Zero / OpenCL / oneAPI packages are owned by the
@@ -230,21 +265,59 @@ export def "strata doctor" [] {
     print {path: (binary), exists: (binary | path exists)}
 }
 
-# Default is portable JIT. Pass an AOT target only after checking ocloc support.
+# Default is portable JIT (SPIR-V, compiled by IGC at the first start). An AOT target needs
+# `ocloc` on PATH: --ocloc-dir / --ocloc-libdir take an unpacked deb, so no root is needed
+# (`apt-get download intel-ocloc && dpkg -x intel-ocloc_*.deb ~/ocloc`). AOT builds take much
+# longer (every kernel is compiled for one device at build time) and only run on that device.
+#
+# --geometry q4_lite is what reads a Qwen4 .strata (Q4S) pack; flash_next is the Qwen3.8 build.
+# --name picks build-<name>, so several geometries sit side by side; serve one with
+# STRATA_BUILD=<name>. Measured arms are in `strata tune`'s header note.
+#
+# What moved on an integrated Arc B390 (Qwen4 Compact, interleaved runs): AOT ptl-h is +0..3%
+# prompt and even on decode, and it needs -DCMAKE_CXX_FLAGS=-DSTRATA_XMX_SG16=1 today (the
+# CMake pattern only treats bmg/lnl as Xe2 builds), and it builds 14 min against 8.
+# STRATA_SYCL_I8_ESIMD=OFF costs 10-30% prompt; STRATA_SYCL_NO_ONEMKL=ON costs 15-20% prompt;
+# STRATA_SYCL_JIT_STATELESS=OFF is neutral. So on Linux the plain JIT build is the fast one,
+# and the switches that pay are runtime ones: see `strata tune`.
 export def "strata build" [
     --jobs(-j): int = 4
     --aot: string
     --tests
     --i8-esimd: string = 'AUTO'
     --slow-iq
+    --geometry(-g): string = 'flash_next'
+    --name(-n): string
+    --no-stateless
+    --no-onemkl
+    --spin-max: int
+    --ocloc-dir: path
+    --ocloc-libdir: path
 ] {
     check-root
     if $jobs < 1 { error make {msg: 'jobs must be positive'} }
-    intel icpx --version
-    let dir = $ROOT | path join $BUILD
-    let parity = if $tests { 'ON' } else { 'OFF' }
+    if $geometry == '' { error make {msg: 'geometry must not be empty'} }
     let target = $aot | default ''
     if $i8_esimd not-in [AUTO ON OFF] { error make {msg: '--i8-esimd must be AUTO, ON or OFF'} }
+    if $ocloc_dir != null {
+        let oc = $ocloc_dir | path expand
+        if not ($oc | path exists) { error make {msg: $"Not found: ($oc)"} }
+        $env.PATH = ($oc | prepend $env.PATH)
+    }
+    let ocloc_lib = if $ocloc_libdir == null { null } else {
+        let lib = $ocloc_libdir | path expand
+        if not ($lib | path exists) { error make {msg: $"Not found: ($lib)"} }
+        $lib
+    }
+    if $target != '' and (which ocloc | is-empty) {
+        error make {
+            msg: 'An AOT build needs ocloc on PATH. Install intel-ocloc, or pass --ocloc-dir (an unpacked deb) with --ocloc-libdir.'
+        }
+    }
+    intel icpx --version
+    let build_name = if $name == null or $name == '' { geometry-build-name $geometry } else { $name }
+    let dir = $ROOT | path join (build-dir $build_name)
+    let parity = if $tests { 'ON' } else { 'OFF' }
     let source = $ROOT | path join engine sycl
     let cmake_source = open --raw ($source | path join CMakeLists.txt)
     mut opts = [
@@ -254,6 +327,18 @@ export def "strata build" [
         $"-DSTRATA_SYCL_PARITY=($parity)"
         $"-DSTRATA_SYCL_AOT=($target)"
     ]
+    if ($ROOT | path join engine cmake strata_geometry.cmake | path exists) {
+        $opts = ($opts | append $"-DSTRATA_GEOMETRY=($geometry)")
+    } else if $geometry != 'flash_next' {
+        error make {msg: 'This checkout has no STRATA_GEOMETRY'}
+    }
+    if ($target =~ '^ptl') and not ($cmake_source | str contains 'ptl') {
+        # ocloc knows ptl-h / ptl-u (Panther Lake, Xe3), but this checkout only marks bmg/lnl as
+        # Xe2 builds, so a ptl AOT build also emits SG8 joint_matrix kernels that ocloc rejects
+        # for Xe3 ("required subgroup size 8 ... unsupported"). Ask for SG16-only device code.
+        print -e 'ptl AOT: adding -DCMAKE_CXX_FLAGS=-DSTRATA_XMX_SG16=1 (the checkout does not treat ptl as Xe2)'
+        $opts = ($opts | append '-DCMAKE_CXX_FLAGS=-DSTRATA_XMX_SG16=1')
+    }
     if ($cmake_source | str contains 'STRATA_SYCL_I8_ESIMD') {
         $opts = ($opts | append $"-DSTRATA_SYCL_I8_ESIMD=($i8_esimd)")
     } else if $i8_esimd != 'AUTO' {
@@ -265,22 +350,49 @@ export def "strata build" [
     } else if $slow_iq {
         error make {msg: 'This checkout does not expose STRATA_SYCL_IQ_DECODE_FAST'}
     }
-    intel cmake -S $source -B $dir -G Ninja ...$opts
-    if $tests {
-        intel cmake --build $dir --parallel ($jobs | into string)
-    } else {
-        (intel
-            cmake
-            --build
-            $dir
-            --target
-            strata
-            --parallel
-            ($jobs | into string)
-        )
+    if ($cmake_source | str contains 'STRATA_SYCL_JIT_STATELESS') {
+        let stateless = if $no_stateless { 'OFF' } else { 'ON' }
+        $opts = ($opts | append $"-DSTRATA_SYCL_JIT_STATELESS=($stateless)")
+    } else if $no_stateless {
+        error make {msg: 'This checkout does not expose STRATA_SYCL_JIT_STATELESS'}
     }
-    if not (binary | path exists) { error make {msg: 'Build did not produce build-sycl/strata'} }
-    intel (binary) --version
+    if ($cmake_source | str contains 'STRATA_SYCL_NO_ONEMKL') {
+        let mkl = if $no_onemkl { 'ON' } else { 'OFF' }
+        $opts = ($opts | append $"-DSTRATA_SYCL_NO_ONEMKL=($mkl)")
+    } else if $no_onemkl {
+        error make {msg: 'This checkout does not expose STRATA_SYCL_NO_ONEMKL'}
+    }
+    if $spin_max != null {
+        if $spin_max < 1 { error make {msg: '--spin-max must be positive'} }
+        if not ($cmake_source | str contains 'STRATA_SYCL_SPIN_MAX') {
+            error make {msg: 'This checkout does not expose STRATA_SYCL_SPIN_MAX'}
+        }
+        $opts = ($opts | append $"-DSTRATA_SYCL_SPIN_MAX=($spin_max | into string)")
+    }
+    # setvars.sh rebuilds LD_LIBRARY_PATH, so an extracted ocloc's libdir is exported after it.
+    if $ocloc_lib == null {
+        intel cmake -S $source -B $dir -G Ninja ...$opts
+    } else {
+        intel-after {LD_LIBRARY_PATH: $ocloc_lib} cmake -S $source -B $dir -G Ninja ...$opts
+    }
+    if $ocloc_lib == null {
+        if $tests {
+            intel cmake --build $dir --parallel ($jobs | into string)
+        } else {
+            intel cmake --build $dir --target strata --parallel ($jobs | into string)
+        }
+    } else {
+        if $tests {
+            intel-after {LD_LIBRARY_PATH: $ocloc_lib} cmake --build $dir --parallel ($jobs | into string)
+        } else {
+            intel-after {LD_LIBRARY_PATH: $ocloc_lib} cmake --build $dir --target strata --parallel ($jobs | into string)
+        }
+    }
+    let built = $dir | path join strata
+    if not ($built | path exists) { error make {msg: $"Build did not produce ($built)"} }
+    print $"Engine: ($built)"
+    print $"Serve a config with this build: STRATA_BUILD=($build_name)"
+    intel $built --version
 }
 
 export def "strata test" [] {
@@ -558,7 +670,7 @@ def --wrapped serve-native [port: int, config?, ...args: string] {
     $cfg | upsert args $engine_args | upsert exe $exe | upsert backend 'sycl' | upsert env $native_env | upsert parallel 1 | to json | save -f $native
     print $"Native Strata: ($exe)"
     print $"Profile: ($env.STRATA_PROFILE? | default 'balanced')"
-    print $"UMA headroom: ($native_env.STRATA_UMA_HEADROOM_GIB) GiB"
+    print $"UMA headroom: ($native_env.STRATA_UMA_HEADROOM_GIB) GiB, Q8 hyper-connection read: ($native_env.STRATA_HC_Q8)"
     print $"Config: ($native)"
     print $"API: http://127.0.0.1:($port)/v1"
     with-env $native_env {
@@ -608,6 +720,9 @@ export def "strata audit" [] {
         STRATA_SYCL_PARITY
         STRATA_SYCL_I8_ESIMD
         STRATA_SYCL_IQ_DECODE_FAST
+        STRATA_SYCL_JIT_STATELESS
+        STRATA_SYCL_NO_ONEMKL
+        STRATA_SYCL_SPIN_MAX
         STRATA_GEOMETRY
     ] {
         print {option: $name, present: ($src | str contains $name)}
@@ -664,6 +779,154 @@ export def "strata bench" [
             end_to_end_tps: (if $tokens != null and $elapsed > 0 { $tokens / $elapsed | math round --precision 2 } else { null })
         }
     }
+}
+
+# A median of numbers (null for an empty list).
+def median [xs: list] {
+    let s = ($xs | sort)
+    let n = ($s | length)
+    if $n == 0 {
+        null
+    } else if ($n mod 2) == 1 {
+        $s | get (($n / 2) | into int)
+    } else {
+        ((($s | get (($n / 2) | into int)) + ($s | get ((($n / 2) | into int) - 1))) / 2)
+    }
+}
+
+# The tok/s of one engine line ending in "-> N tok/s", null when the line is missing.
+def line-tok-s [lines: list<string>, pattern: string] {
+    let hit = ($lines | where {|l| $l =~ $pattern } | last)
+    if $hit == null {
+        null
+    } else {
+        let m = ($hit | parse --regex '->\s*(?<n>[0-9.]+) tok/s')
+        if ($m | is-empty) { null } else { $m.0.n | into float }
+    }
+}
+
+# Sweep the runtime switches that moved decode or prompt speed on this engine, and print a
+# table of medians. Runs the engine binary directly (no server, no HTTP), so `--tokens-file`
+# must hold a pretokenized prompt: comma- or space-separated token ids.
+#
+# Why these arms, and what they gave here (Arc B390 integrated, Panther Lake, oneAPI 2026.2.1,
+# Qwen4-35B-A3B Compact .strata pack, 3072-token prompt, 128 greedy tokens, 3 runs, medians,
+# --headroom 4 --expert-cache 10240 so every expert is resident):
+#   baseline          510 prefill / 29.8 decode
+#   hc-q8             509 / 32.2    +8% decode: read the Q8_0 hyper-connections directly
+#   hc-q8+mmq         492 / 32.0    prompt MMQ adds nothing here and costs a little prompt speed
+#   gr-fused          533 / 30.6    fused hyper-connection RMSNorm+projection: +4.5% prefill
+#   mmvq-kreg         569 / 24.7    -18% decode: register-cached activation tiles lose here
+#   mmvq-old          568 / 28.7    -4% decode: the shipped matvec kernels are the fast ones
+# The switch that beat every one of them is not in this table because it is not a switch: the
+# expert cache. 4585 slots gave 18 tok/s decode, 10240 gave 30.6. On a shared-memory (UMA) GPU
+# `STRATA_UMA_HEADROOM_GIB` decides it, which is what --headroom sets for every arm. Watch the
+# slots column: a run clamped to 3000-6000 slots measures the CPU pool, not the GPU.
+export def "strata tune" [
+    --config(-c): path
+    --tokens-file(-t): path
+    --max-new: int = 128
+    --runs: int = 3
+    --max-context: int = 8192
+    --expert-cache: int = 0
+    --headroom: int = 0
+    --arms: list<string> = []
+    --set: list<string> = []
+] {
+    check-root
+    if not (binary | path exists) { error make {msg: 'Run strata build first (or set STRATA_BUILD).'} }
+    if $tokens_file == null {
+        error make {msg: 'Pass --tokens-file with a pretokenized prompt (comma- or space-separated ids).'}
+    }
+    if $runs < 1 or $max_new < 1 { error make {msg: 'runs and max-new must be positive'} }
+    let tokfile = $tokens_file | path expand
+    if not ($tokfile | path exists) { error make {msg: $"Not found: ($tokfile)"} }
+    let selected = if $config == null or $config == '' {
+        let choices = strata configs
+        if ($choices | is-empty) {
+            error make {msg: 'No run configs. Create one with strata config, or pass --config.'}
+        }
+        if ($choices | length) == 1 { $choices | first } else { $choices | input list 'Strata model config' }
+    } else {
+        $config | path expand
+    }
+    if $selected == null { return }
+    let cfg = open $selected
+    if ($cfg.args? | default [] | is-empty) { error make {msg: 'Config must contain model-specific engine args.'} }
+    let base_env = runtime-env ($cfg.env? | default {})
+    mut args = ($cfg.args | each {|a| $a | into string })
+    $args = (set-engine-option $args '--max-context' ($max_context | into string))
+    if $expert_cache > 0 {
+        $args = (set-engine-option $args '--expert-cache' ($expert_cache | into string))
+    }
+    $args = ($args | append ['--tokens-file' $tokfile '--max-new' ($max_new | into string)])
+    let engine_args = $args
+    let headroom_env = if $headroom > 0 { {STRATA_UMA_HEADROOM_GIB: ($headroom | into string)} } else { {} }
+    let catalogue = {
+        baseline: {}
+        hc-q8: {STRATA_HC_Q8: '1'}
+        mmq: {STRATA_PREFILL_MMQ: '1'}
+        'hc-q8+mmq': {STRATA_HC_Q8: '1', STRATA_PREFILL_MMQ: '1'}
+        gr-fused: {STRATA_GR_FUSED: '1'}
+        'hc-q8+gr-fused': {STRATA_HC_Q8: '1', STRATA_GR_FUSED: '1'}
+        mmvq-kreg: {STRATA_MMVQ_KREG: '1'}
+        mmvq-old: {STRATA_MMVQ_A2: '0', STRATA_MMVQ_WIDE_32: '0'}
+    }
+    mut chosen = {}
+    if ($arms | is-empty) {
+        $chosen = $catalogue
+    } else {
+        for a in $arms {
+            if not ($a in ($catalogue | columns)) {
+                error make {msg: $"Unknown arm ($a). Choose from: ($catalogue | columns | str join ', ')"}
+            }
+            $chosen = ($chosen | upsert $a ($catalogue | get $a))
+        }
+    }
+    for extra in $set {
+        let parts = ($extra | split row '=')
+        if ($parts | length) < 2 { error make {msg: $"--set wants NAME=VAL or arm:NAME=VAL, got ($extra)"} }
+        if ($parts | length) == 2 {
+            $chosen = ($chosen | upsert 'custom' (($chosen | get -o custom | default {}) | upsert $parts.0 $parts.1))
+        } else {
+            let kv = ($extra | split row ':' | get 1)
+            let kvp = ($kv | split row '=')
+            $chosen = ($chosen | upsert $parts.0 ((($chosen | get -o $parts.0 | default {}) | upsert $kvp.0 $kvp.1)))
+        }
+    }
+    print $"Engine : ($chosen | columns | length) arms, ($runs) runs each, binary (binary), config ($selected)"
+    print $"Prompt : ($tokfile), max-new ($max_new), max-context ($max_context)"
+    let rows = ($chosen | transpose name switches | each {|arm|
+        let arm_env = ($base_env | merge $headroom_env | merge $arm.switches)
+        mut pref = []
+        mut dec = []
+        mut slots = []
+        for run in (1..$runs) {
+            let res = (with-env $arm_env { do { intel (binary) ...$engine_args } } | complete)
+            # the timing summaries are on stdout; stderr carries a same-named progress line
+            let out = ($res.stdout | lines)
+            let perr = ($res.stderr | lines)
+            let p = (line-tok-s $out 'prefill\s+[0-9]+ tokens in')
+            let d = (line-tok-s $out '^\s*decode\s+[0-9]+ tokens in')
+            let slot_line = ($perr | where {|l| $l =~ 'expert cache [0-9]+ slots' } | last)
+            if $p != null { $pref = ($pref | append $p) }
+            if $d != null { $dec = ($dec | append $d) }
+            if $slot_line != null {
+                $slots = ($slots | append (($slot_line | parse --regex 'expert cache (?<n>[0-9]+) slots').0.n))
+            }
+            if $res.exit_code != 0 {
+                print -e $"$($arm.name) run ($run) failed (exit ($res.exit_code))"
+            }
+        }
+        {
+            arm: $arm.name
+            prefill_tok_s: (median $pref)
+            decode_tok_s: (median $dec)
+            slots: ($slots | uniq | str join '/')
+            runs_ok: ($pref | length)
+        }
+    })
+    $rows
 }
 
 # Direct entry point for ai-tools.nu. Parse serve flags in a wrapped command;
@@ -727,6 +990,14 @@ def --wrapped main [action: string = 'help', ...args: string] {
         }
         'doctor' => { strata doctor }
         'status' => { strata status }
-        _ => { print 'Import with use toolkit.nu *; bridge actions: status, configs, catalog. Routed actions: serve, server, engine, configs, catalog, download, config, doctor, status, python, build, audit, profiles, bench (import toolkit for typed options)' }
+        'tune' => {
+            if ($args | is-empty) {
+                error make {
+                    msg: 'For sweep options: cd to Strata, use toolkit.nu *, then strata tune --help'
+                }
+            }
+            strata tune ...$args
+        }
+        _ => { print 'Import with use toolkit.nu *; bridge actions: status, configs, catalog. Routed actions: serve, server, engine, configs, catalog, download, config, doctor, status, python, build, audit, profiles, bench, tune (import toolkit for typed options)' }
     }
 }

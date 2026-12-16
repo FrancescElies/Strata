@@ -146,3 +146,37 @@ Run the whole check before a merge, not the folders touched: `python3 tools/chec
 3. Whether the iGPU should be listed with a `unified_gb` in `catalog.INTEL_ARC` or kept out of it and handled by a
    separate "shared-memory Intel GPU" path, since that table's comment exists to keep such chips out.
 4. Whether the Qwen4 `.strata` prep decision should move out of `runner.py` into `qwen4_family`.
+
+## Where the tokens are: build switches vs runtime switches (measured here)
+
+Qwen4-35B-A3B Compact `.strata` pack, engine JIT `q4_lite` build, 3072-token prompt, 128 greedy tokens,
+`--headroom 4 --expert-cache 10240` so all 10240 experts are resident, 3 runs per arm (medians). Arms that
+moved decode or prompt, interleaved with a baseline run each time:
+
+| Arm | Prefill tok/s | Decode tok/s | Note |
+| --- | ---: | ---: | --- |
+| baseline (engine defaults) | 510 | 29.8 | `STRATA_HC_Q8` off, MMQ auto |
+| `STRATA_HC_Q8=1` | 509 | 32.2 | **+8% decode**, neutral prompt; reads the Q8_0 hyper-connections instead of BF16 copies |
+| `STRATA_GR_FUSED=1` | 533 | 30.6 | +4.5% prompt, decode neutral |
+| `STRATA_PREFILL_MMQ=1` | 492 | 32.0 | with `HC_Q8`: MMQ adds nothing here and costs a little prompt speed |
+| `STRATA_MMVQ_KREG=1` | 569 | 24.7 | -18% decode: leave off on this device |
+| `STRATA_MMVQ_A2=0 STRATA_MMVQ_WIDE_32=0` | 568 | 28.7 | the shipped matvec kernels are the fast ones |
+
+Build switches (same pack, interleaved 1-2 runs each, so treat as +-5%):
+
+| Build | Prefill | Decode | Note |
+| --- | ---: | ---: | --- |
+| JIT (default) | 480-575 | 31-33 | the fast build on Linux here |
+| AOT `ptl-h` | 407-521 | 29-32 | even with JIT. Needs `ocloc` (an unpacked `intel-ocloc` deb works, no root) **and** `-DCMAKE_CXX_FLAGS=-DSTRATA_XMX_SG16=1`: `engine/sycl/CMakeLists.txt` only treats `bmg`/`lnl` as Xe2, so a `ptl` AOT build also emits SG8 `joint_matrix` kernels that ocloc rejects for Xe3 ("required subgroup size 8 ... unsupported", "Unsupported JointMatrix operation") |
+| `STRATA_SYCL_I8_ESIMD=OFF` | 377-500 | 31-33 | the fused int8 ESIMD expert path is worth 10-30% of prompt speed |
+| `STRATA_SYCL_NO_ONEMKL=ON` | 323-403 | 28-31 | oneMKL is worth 15-20% of prompt speed (the Windows default has no oneMKL; on Linux keep it) |
+| `STRATA_SYCL_JIT_STATELESS=OFF` | 561 | 31-33 | neutral; not worth the 4 GiB-pointer exposure |
+
+The dominant lever is not a switch at all: **expert cache size**. The same binary and prompt gave 18 tok/s decode
+with 4,585 slots and 30.6 tok/s with 10,240. On a 30 GiB shared pool that number is decided by `MemAvailable` at
+start, so it moves between runs (4.2k to 10.2k slots observed back to back, because the previous run's page cache
+is still counted). Pin `STRATA_UMA_HEADROOM_GIB`, pin `--expert-cache`, and drop caches before a measurement round,
+or the same build measures 18 and 30 tok/s an hour apart.
+
+End to end on this box: `STRATA_PROFILE=performance` (headroom 4 GiB + `STRATA_HC_Q8=1`) is the toolkit's
+recommended setting; `strata tune` re-runs the table above against the current binary and config.
