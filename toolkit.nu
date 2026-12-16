@@ -809,6 +809,11 @@ def line-tok-s [lines: list<string>, pattern: string] {
 # table of medians. Runs the engine binary directly (no server, no HTTP), so `--tokens-file`
 # must hold a pretokenized prompt: comma- or space-separated token ids.
 #
+# The arms are environment switches, because that is what this command can vary. The largest
+# decode lever on a Qwen4 pack is not one: it is the MTP drafter in the run config
+# (`--mtp <...>/mtp/rt --mtp-q4 proj --mtp-hnorm stream` with `--spec 4`), worth +58% decode on
+# its own. Put it in the config first, then sweep the env arms against that config.
+#
 # Why these arms, and what they gave here (Arc B390 integrated, Panther Lake, oneAPI 2026.2.1,
 # Qwen4-35B-A3B Compact .strata pack, 3072-token prompt, 128 greedy tokens, 3 runs, medians,
 # --headroom 4 --expert-cache 10240 so every expert is resident):
